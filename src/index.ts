@@ -14,7 +14,7 @@ import {
   type Secret,
 } from "./checks.ts";
 import { validate, type Config } from "./config.ts";
-import { inspectKey, type KeyInfo, type Mode } from "./key.ts";
+import { checkKey, type KeyInfo, type Mode } from "./key.ts";
 import { NetworkError, StripeApiError, createClient, missingPermission } from "./stripe.ts";
 
 export {
@@ -22,6 +22,7 @@ export {
   type Access,
   type Config,
   type DashboardItem,
+  type Environment,
   type PriceSpec,
   type ProductSpec,
   type WebhookSpec,
@@ -49,6 +50,8 @@ export type Options = {
   only?: string[];
   /** Count warnings as failures. */
   strict?: boolean;
+  /** Stores a new webhook's signing secret and says where it went. Without it, the report holds the secret. */
+  storeSecret?: (secret: Secret) => Promise<string>;
   fetch?: typeof fetch;
   now?: () => number;
 };
@@ -82,13 +85,7 @@ export async function preflight(config: Config, options: Options): Promise<Repor
   if (unknown.length) {
     throw new Error(`Unknown check "${unknown.join(", ")}". Known: ${CHECKS.map(([field]) => field).join(", ")}`);
   }
-  const key = inspectKey(options.key);
-  if (options.expect && options.expect !== key.mode) {
-    throw new Error(`Expected a ${options.expect} key, but this is a ${key.type} key.`);
-  }
-  if (options.sandbox && key.mode === "live") {
-    throw new Error(`A sandbox has test keys only, but this is a ${key.type} key.`);
-  }
+  const key = checkKey(options.key, options);
   if (options.apply && key.mode === "live" && !options.confirmLive) {
     throw new Error("Refusing to change a live account without --confirm-live.");
   }
@@ -100,6 +97,7 @@ export async function preflight(config: Config, options: Options): Promise<Repor
     replacePrices: Boolean(options.replacePrices),
     now: options.now ?? Date.now,
     secrets: [],
+    storeSecret: options.storeSecret,
     ids: { products: {}, prices: {}, webhooks: {} },
   };
   const results: Result[] = [];

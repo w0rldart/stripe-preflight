@@ -18,3 +18,11 @@ export function inspectKey(key: string): KeyInfo {
   }
   return { type: `${match[1]}_${match[2]}`, mode: match[2] as Mode, restricted: match[1] === "rk" };
 }
+
+/** The key's type, or an error when it does not fit the run: another mode, or a live key for a sandbox. */
+export function checkKey(key: string, run: { expect?: Mode; sandbox?: boolean }): KeyInfo {
+  const info = inspectKey(key);
+  if (run.expect && run.expect !== info.mode) throw new Error(`Expected a ${run.expect} key, but this is a ${info.type} key.`);
+  if (run.sandbox && info.mode === "live") throw new Error(`A sandbox has test keys only, but this is a ${info.type} key.`);
+  return info;
+}
