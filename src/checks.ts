@@ -35,6 +35,8 @@ export type Context = {
   secrets: Secret[];
   /** Stores a secret and says where it went, such as "in .dev.vars as STRIPE_WEBHOOK_SECRET". */
   storeSecret?: (secret: Secret) => Promise<string>;
+  /** The key is the app's own (true) or a setup key (false). Unknown when undefined. */
+  site?: boolean;
   ids: Ids;
 };
 
@@ -237,6 +239,10 @@ export const permissions: Check = async (config, ctx) => {
       },
     ];
   }
+  if (ctx.site === false) {
+    // A setup key is restricted too, but passing says nothing about the key the app uses.
+    return [{ area, status: "skip", message: "this run uses a setup key", fix: "Run check with the app's key: an environment with site: true." }];
+  }
   const missing: string[] = [];
   const odd: string[] = [];
   for (const [resource, access] of wanted) {
@@ -308,7 +314,7 @@ export const dashboard: Check = async (config, ctx) => {
       message,
       details: [link(step.path, ctx, "perMode" in step && step.perMode)],
     });
-    if (item === "restrictedKey" && ctx.key.restricted) {
+    if (item === "restrictedKey" && ctx.key.restricted && ctx.site !== false) {
       return { area: "dashboard", status: "pass", message: "A restricted key for the app: this run uses one" };
     }
     if (item === "branding" && branding) {

@@ -297,6 +297,20 @@ test("permissions: probes each resource and names what Stripe asks for", async (
   assert.equal(stripe.calls.find((c) => c.path === "/v1/products")?.query.get("limit"), "1");
 });
 
+test("a setup key passes neither the permissions check nor the restricted-key step; the app's key does", async () => {
+  const stripe = () => fakeStripe(on("GET", "/v1/account", 200, { id: "acct_1", business_profile: {} }), on("POST", "/v1/refunds", 400, { error: { message: "Received unknown parameter: preflight_probe" } }));
+  const config: Config = { permissions: { refunds: "write" }, dashboard: ["restrictedKey"] };
+  const view = (report: Report) => report.results.filter((r) => r.area === "permissions" || r.area === "dashboard").map((r) => [r.area, r.status, r.message]);
+  assert.deepEqual(view(await run(config, stripe(), "rk_live_x", { site: false })), [
+    ["permissions", "skip", "this run uses a setup key"],
+    ["dashboard", "todo", "A restricted key for the app, with only the permissions it needs"],
+  ]);
+  assert.deepEqual(view(await run(config, stripe(), "rk_live_x", { site: true })), [
+    ["permissions", "pass", "refunds write"],
+    ["dashboard", "pass", "A restricted key for the app: this run uses one"],
+  ]);
+});
+
 test("permissions: skipped for a secret key, which has them all", async () => {
   const stripe = fakeStripe(on("GET", "/v1/account", 200, { id: "acct_1", business_profile: {} }));
   const [r] = results(await run({ permissions: { refunds: "write" } }, stripe), "permissions");

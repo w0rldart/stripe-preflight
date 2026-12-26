@@ -160,7 +160,7 @@ Each environment can set:
 - `sandbox`: `true` for a Stripe sandbox, as with `--sandbox`.
 - `keyFile`: the file that holds the key. `~` is your home folder. A relative path starts at the config file.
 - `keyVar`: the variable in that file. Default `STRIPE_SECRET_KEY`.
-- `site`: `true` for the app's own restricted key. When its key file is missing, and in `keys`, the tool lists the permissions from `permissions` to give it.
+- `site`: `true` for the app's own restricted key. When its key file is missing, and in `keys`, the tool lists the permissions from `permissions` to give it. Stripe's newer keys are all restricted, so only an environment with `site: true` can pass the permissions check and the restricted-key step; on the others they are skipped.
 - `webhookSecret`: where `apply` stores the signing secret of a webhook it creates, instead of printing it. `{ file: ".dev.vars" }` sets the line `STRIPE_WEBHOOK_SECRET=...` in that file and keeps every other line. `{ command: "..." }` runs the command with the secret on its input, the way `wrangler secret put` and `gh secret set` read it. The secret and its name are also in `STRIPE_PREFLIGHT_SECRET` and `STRIPE_PREFLIGHT_SECRET_NAME`, for tools that take the value as an argument.
 
 A flag on the command line wins over the environment. `apply` with a live key still needs `--confirm-live`.

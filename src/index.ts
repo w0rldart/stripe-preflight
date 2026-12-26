@@ -52,6 +52,11 @@ export type Options = {
   strict?: boolean;
   /** Stores a new webhook's signing secret and says where it went. Without it, the report holds the secret. */
   storeSecret?: (secret: Secret) => Promise<string>;
+  /**
+   * true when the key is the app's own, false when it is a key for setup. Stripe's newer keys are all restricted,
+   * so only the app's key may pass the permissions check and the restricted-key step. Unknown when left out.
+   */
+  site?: boolean;
   fetch?: typeof fetch;
   now?: () => number;
 };
@@ -98,6 +103,7 @@ export async function preflight(config: Config, options: Options): Promise<Repor
     now: options.now ?? Date.now,
     secrets: [],
     storeSecret: options.storeSecret,
+    site: options.site,
     ids: { products: {}, prices: {}, webhooks: {} },
   };
   const results: Result[] = [];

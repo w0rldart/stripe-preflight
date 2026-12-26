@@ -219,6 +219,8 @@ async function run(args: string[], io: Io): Promise<number> {
     only: values.only?.split(",").map((name) => name.trim()).filter(Boolean),
     strict: values.strict,
     storeSecret,
+    // Only an environment says whose key this is. Without one, a restricted key counts as the app's, as before.
+    site: env ? Boolean(env.site) : undefined,
     fetch: io.fetch,
   });
   out(values.json ? JSON.stringify(report, null, 2) : formatText(report));
