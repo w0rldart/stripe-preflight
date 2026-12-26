@@ -1,5 +1,8 @@
 # stripe-preflight
 
+[![CI](https://github.com/w0rldart/stripe-preflight/actions/workflows/ci.yml/badge.svg)](https://github.com/w0rldart/stripe-preflight/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/stripe-preflight)](https://www.npmjs.com/package/stripe-preflight)
+
 Checks that a Stripe account is ready for your app, and sets up the parts Stripe's API allows.
 
 Most Stripe setup happens by hand in the Dashboard, and small mistakes stay hidden until a real order goes wrong: a webhook missing one event, a restricted key without one permission, a payment method left off, a price that still has last year's amount. stripe-preflight compares the account with a short config file and reports each gap with the fix.
@@ -15,13 +18,24 @@ FAIL  payment methods  off: bizum
 SKIP  permissions      a secret key has every permission
                        Run check with the app's restricted key to test what it can do.
 PASS  deliveries       no failed deliveries in the last 3 days
-TODO  dashboard        Customer emails: turn on Refunds
+TODO  dashboard        Customer emails: turn on Refunds (the API cannot read it)
                        https://dashboard.stripe.com/settings/emails
 
 2 failed, 1 skipped, 1 to confirm in the Dashboard.
 ```
 
-It needs Node 22.18 or later and has no dependencies.
+It needs Node 22.18 or later. It has no dependencies, talks only to api.stripe.com, and never prints your key.
+
+## Quick start
+
+Put a secret key in a file outside your project, as the line `STRIPE_SECRET_KEY=sk_live_...`. Then:
+
+```sh
+npx stripe-preflight init --env-file ~/.config/stripe/live.env
+npx stripe-preflight --env live
+```
+
+`init` reads the account and writes `stripe-preflight.config.ts`. Add what your app needs that the account lacks, such as a webhook event or a payment method, and `npx stripe-preflight apply --env live --confirm-live` sets it up. [examples](examples) has configs for a shop and a subscription app.
 
 ## What it checks
 
@@ -33,13 +47,15 @@ It needs Node 22.18 or later and has no dependencies.
 | catalog | Each product exists with its name, description and metadata, and has an active price for each amount. | Creates or updates products and prices |
 | permissions | Your app's restricted key has every permission it needs. | Reports only |
 | deliveries | Events Stripe failed to deliver in the last few days. | Reports only |
-| dashboard | Steps Stripe offers no API for, each with a link. | You confirm them |
+| dashboard | Steps done in the Dashboard, each with a link. Branding and the restricted key pass when the account or the key in use shows them done; Stripe's API cannot read the rest. | You confirm them |
 
 ## Use
 
 ```sh
-npx stripe-preflight          # check: reports, changes nothing
-npx stripe-preflight apply    # also creates or fixes webhooks, payment methods, products and prices
+npx stripe-preflight                      # check: reports, changes nothing
+npx stripe-preflight apply                # also creates or fixes webhooks, payment methods, products and prices
+npx stripe-preflight init                 # writes a config from what the account has now
+npx stripe-preflight compare sandbox live # shows where two environments differ
 ```
 
 The key comes from `STRIPE_SECRET_KEY`. To read it from a file instead:
@@ -52,7 +68,8 @@ The file is read directly, so a key exported in your shell cannot take its place
 
 | Option | |
 | --- | --- |
-| `--config <file>` | Config file. By default `stripe-preflight.config.ts`, `.mts`, `.mjs`, `.js` or `.json` in the current folder. |
+| `--config <file>` | Config file. By default `stripe-preflight.config.ts`, `.mts`, `.mjs`, `.js` or `.json` in the current folder. With `init`, the file to write. |
+| `--env <name>` | Use an environment from the config: its key file, mode and secret storage. See [Environments](#environments). |
 | `--env-file <file>` | Read the key from this file. |
 | `--key-var <name>` | The variable that holds the key. Default `STRIPE_SECRET_KEY`. |
 | `--expect <mode>` | `test` or `live`. Stops if the key is of the other mode. |
@@ -63,7 +80,7 @@ The file is read directly, so a key exported in your shell cannot take its place
 | `--strict` | Count warnings as failures. |
 | `--json` | Print the report as JSON. |
 
-Exit codes: `0` when every check passed, `1` when one failed, `2` when the run could not start.
+Exit codes: `0` when every check passed, `1` when one failed, `2` when the run could not start. For `compare`, `1` means the two differ.
 
 ## Config
 
@@ -102,16 +119,94 @@ export default {
 
 Every field is optional.
 
+- `environments` names the accounts and modes you run against. See [Environments](#environments).
 - `webhooks[].url` takes one URL, or `{ test, live }` when the modes use different ones.
 - `webhooks[].apiVersion` should match the version your Stripe library pins. Stripe sets it when the endpoint is created and cannot change it later, so `apply` never touches it. If it is wrong, delete the endpoint in the Dashboard and run `apply` again.
 - `webhooks[].description` and `webhooks[].metadata` are optional. When set, a difference is a warning and `apply` updates it. A new endpoint also gets `stripe_preflight: "1"` in its metadata.
+- `webhooks[].secretName` is the variable your app reads the endpoint's signing secret from. Default `STRIPE_WEBHOOK_SECRET`. It matters when an environment stores new secrets, and two endpoints then need different names.
 - `paymentMethods` uses Stripe's API names, such as `card`, `bizum`, `apple_pay`, `google_pay`, `twint`, `ideal`.
 - `catalog.products[].key` finds the product through a metadata field, `preflight_key` unless you set `catalog.keyField`. A price matches when currency, amount and interval match. Amounts are in the smallest unit, so `1900` is 19.00 EUR. Leave out `interval` for a one-time price. `name` is yours, such as the variable that will hold the price's ID; the report lists every ID under that name.
 - `permissions` takes `read` or `write` for: `charges`, `checkout_sessions`, `coupons`, `customers`, `events`, `invoices`, `payment_intents`, `payment_method_configurations`, `prices`, `products`, `promotion_codes`, `refunds`, `subscriptions`, `webhook_endpoints`.
 - `deliveries` is on by default over 3 days. Set `{ days: 7 }`, or `false` to turn it off.
-- `dashboard` takes `receipts`, `refunds`, `publicDetails`, `branding`, `team`, `restrictedKey`, or your own `{ label, url }`.
+- `dashboard` takes `receipts`, `refunds`, `publicDetails`, `branding`, `team`, `restrictedKey`, or your own `{ label, url }`. `publicDetails` names only what the account check does not cover, and always the terms of service URL, which Checkout needs before it can ask buyers to accept your terms.
 
 For types in your editor, install the package and wrap the object in `defineConfig` from `stripe-preflight`.
+
+## Environments
+
+Most apps run against two or three keys: the sandbox, live, and the app's own restricted key. Name them once in the config, and pick one with `--env`:
+
+```ts
+export default {
+  environments: {
+    sandbox: { sandbox: true, envFile: "~/.config/stripe/shop-test.env" },
+    live: { mode: "live", envFile: "~/.config/stripe/shop-live.env", webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" } },
+    app: { mode: "live", envFile: "~/.config/stripe/shop-app.env" },
+  },
+  // the rest of the config
+};
+```
+
+```sh
+npx stripe-preflight --env sandbox
+npx stripe-preflight apply --env live --confirm-live
+npx stripe-preflight --env app --only permissions
+```
+
+Each environment can set:
+
+- `mode`: `test` or `live`. The run stops if the key is of the other mode, as with `--expect`.
+- `sandbox`: `true` for a Stripe sandbox, as with `--sandbox`.
+- `envFile`: the file that holds the key. `~` is your home folder. A relative path starts at the config file.
+- `keyVar`: the variable in that file. Default `STRIPE_SECRET_KEY`.
+- `webhookSecret`: where `apply` stores the signing secret of a webhook it creates, instead of printing it. `{ file: ".dev.vars" }` sets the line `STRIPE_WEBHOOK_SECRET=...` in that file and keeps every other line. `{ command: "..." }` runs the command with the secret on its input, the way `wrangler secret put` and `gh secret set` read it. The secret and its name are also in `STRIPE_PREFLIGHT_SECRET` and `STRIPE_PREFLIGHT_SECRET_NAME`, for tools that take the value as an argument.
+
+A flag on the command line wins over the environment. `apply` with a live key still needs `--confirm-live`.
+
+If storing fails, the report says why and prints the secret, so it is never lost. A secret that was stored is not printed.
+
+## Start from an existing account
+
+```sh
+npx stripe-preflight init --env-file ~/.config/stripe/shop-live.env
+```
+
+`init` reads the account and writes `stripe-preflight.config.ts`: the public details, every webhook endpoint with its events and API version, the payment methods that are on, the Dashboard steps, and the products that carry a `preflight_key` in their metadata, with their active prices. It lists the products and prices it left out, such as a tiered price, which has no fixed amount. With a restricted key, it also records the permissions the key has. The key file becomes the config's first environment.
+
+It never overwrites a config. Pass `--config <file>` to write somewhere else, or a `.json` name for JSON. It changes nothing in Stripe. Review the file before you run `apply`, since `apply` changes the account to match it.
+
+## Compare two environments
+
+```sh
+npx stripe-preflight compare sandbox live
+```
+
+```
+stripe-preflight 0.1.0: sandbox (sandbox, sk_test) against live (live mode, sk_live)
+
+SAME  account          country ES
+DIFF  webhook          only in live: https://shop.example.com/api/stripe
+DIFF  payment methods  on only in live: bizum
+SAME  catalog          pro, EUR 1900/month
+
+2 differences.
+```
+
+`compare` reads both accounts the way `init` does and lists where they differ: webhook events and API versions, payment methods, products and prices, and, when both sides use a restricted key, permissions. With an environment for each restricted key, such as `sandbox-app` and `app`, it confirms the live key got the same permissions as the sandbox one. Public details count only when neither side is a sandbox. One endpoint on each side at different URLs, such as a tunnel and the live site, is compared as a pair. It changes nothing in Stripe.
+
+## In CI
+
+The repository is also a GitHub Action. It runs `check` only, since `apply` would print new secrets into the job log.
+
+```yaml
+- uses: actions/checkout@v7
+- uses: w0rldart/stripe-preflight@v0.1.0
+  with:
+    key: ${{ secrets.STRIPE_PREFLIGHT_KEY }}
+    args: --expect live --only webhooks,paymentMethods,catalog,deliveries
+```
+
+Give it a restricted key that can only read, and leave out the permissions check, which tests your app's own key. Key files don't exist on a CI runner, so pass `--expect` or `--sandbox` rather than `--env`. Pin a version tag. [examples/github-workflow.yml](examples/github-workflow.yml) is a complete workflow that also runs every Monday.
 
 ## Prices
 
@@ -130,8 +225,9 @@ Then run `check` with the restricted key your app uses. That run tests the key's
 - `--expect live` stops a run that was handed a test key by mistake, and the other way round.
 - The key is never printed. Reports show only its type, such as `rk_live`.
 - `apply` never deletes anything.
-- A new webhook's signing secret is printed once, because Stripe shows it only when the endpoint is created. Store it straight away.
-- That secret is part of the output, `--json` included. Don't run `apply` where the output ends up in logs, such as CI.
+- A new webhook's signing secret is printed once, because Stripe shows it only when the endpoint is created. Store it straight away, or let an environment store it for you.
+- A printed secret is part of the output, `--json` included. Don't run `apply` where the output ends up in logs, such as CI.
+- `init` and `compare` only read.
 - Each request times out after 30 seconds. Network errors, 429 and 5xx answers are retried twice, and a retried change carries the same idempotency key, so it can't happen twice.
 
 ## How permissions are checked
@@ -151,11 +247,17 @@ console.log(formatText(report));
 
 `report.ok` is false when any check failed. `report.results` holds one entry per check with `area`, `status`, `message`, and optional `details` and `fix`. `report.ids` has the IDs found or created: `products` by key, `prices` by name, `webhooks` by URL.
 
-The options match the CLI flags: `apply`, `confirmLive`, `expect`, `replacePrices`, `only` and `strict`.
+The options match the CLI flags: `apply`, `confirmLive`, `expect`, `sandbox`, `replacePrices`, `only` and `strict`. `storeSecret` takes a function that stores a new webhook signing secret and returns where it went; without it, the secret is in `report.secrets`.
+
+## How it compares
+
+- **The Stripe CLI** runs things for you: it forwards webhooks to your machine, triggers test events, tails logs and makes raw API calls. It has no list of what your app needs to check against. The two work well together.
+- **Stripe's Terraform provider** manages products, prices and other Stripe resources as infrastructure as code, with Terraform and its state. Choose it if you already run Terraform. stripe-preflight needs no state, and also tests things that are not resources, such as your app key's permissions, failed deliveries and whether the account can take payments.
+- **Alchemy** manages Stripe products, prices and webhooks as code inside its own infrastructure-as-code tool (`@alchemy.run/stripe`). The same trade applies.
 
 ## What it does not do
 
-Customer emails, branding, team access and creating API keys have no Stripe API, so it lists them for you to confirm.
+Customer emails, team access and creating API keys have no Stripe API, so it lists them for you to confirm.
 
 ## Tests
 
@@ -163,7 +265,7 @@ Customer emails, branding, team access and creating API keys have no Stripe API,
 npm test
 ```
 
-The tests use recorded Stripe answers. To also run against a real test account, set `STRIPE_TEST_KEY` to a test-mode secret key, and `STRIPE_TEST_LIMITED_KEY` to a test-mode restricted key that has Products: Read and nothing else. Those runs only read.
+CI runs them on every push. The tests use recorded Stripe answers. To also run against a real test account, set `STRIPE_TEST_KEY` to a test-mode secret key, and `STRIPE_TEST_LIMITED_KEY` to a test-mode restricted key that has Products: Read and nothing else. Those runs only read.
 
 ## License
 

@@ -1,0 +1,34 @@
+name: Stripe Preflight
+description: Check that a Stripe account has what your app needs, and fail the job when it drifts.
+author: Alexandru Budurovici
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  key:
+    description: A Stripe key, from a secret. A restricted key with read access is enough, since the action only checks.
+    required: true
+  args:
+    description: Options for the check, such as "--expect live --only webhooks,permissions".
+    required: false
+    default: ""
+  working-directory:
+    description: The folder that holds stripe-preflight.config.ts.
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+    # Runs check only: apply would print new signing secrets into the job log.
+    # The options are split on spaces and never run as code.
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        STRIPE_SECRET_KEY: ${{ inputs.key }}
+        ARGS: ${{ inputs.args }}
+      run: node "$GITHUB_ACTION_PATH/src/bin.ts" check $ARGS
