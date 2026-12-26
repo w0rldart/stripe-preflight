@@ -1,0 +1,27 @@
+# Save as .github/workflows/stripe.yml in your app. It fails when the live Stripe account
+# drifts from stripe-preflight.config.ts: on every push to main, and every Monday morning.
+name: Stripe
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: w0rldart/stripe-preflight@v0.1.0
+        with:
+          # A live restricted key made for this check, with read access only: Webhook Endpoints,
+          # Payment Method Configurations, Events, Products and Prices. The permissions check is
+          # left out, since it tests your app's own key.
+          key: ${{ secrets.STRIPE_PREFLIGHT_KEY }}
+          args: --expect live --only webhooks,paymentMethods,catalog,deliveries

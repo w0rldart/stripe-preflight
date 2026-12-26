@@ -1,0 +1,30 @@
+// A shop that takes one-off payments through Stripe Checkout and runs on Cloudflare Workers.
+// Prices live in the shop's own code, so there is no catalog here.
+export default {
+  environments: {
+    sandbox: { sandbox: true, envFile: "~/.config/stripe/shop-test.env" },
+    live: {
+      mode: "live",
+      envFile: "~/.config/stripe/shop-live.env",
+      // apply sends a new webhook's signing secret straight to the Worker.
+      webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" },
+    },
+    // The restricted key the Worker uses: stripe-preflight --env site --only permissions
+    site: { mode: "live", envFile: "~/.config/stripe/shop-site.env" },
+  },
+  account: { country: "ES", businessName: "Example Shop", supportEmail: "hello@shop.example" },
+  webhooks: [
+    {
+      url: "https://shop.example/api/stripe",
+      events: ["checkout.session.completed", "checkout.session.async_payment_succeeded"],
+      apiVersion: "2026-10-28.endive",
+    },
+  ],
+  paymentMethods: ["card", "apple_pay", "google_pay"],
+  permissions: {
+    checkout_sessions: "write",
+    refunds: "write",
+    payment_intents: "read",
+  },
+  dashboard: ["publicDetails", "receipts", "refunds", "branding", "team", "restrictedKey"],
+};
