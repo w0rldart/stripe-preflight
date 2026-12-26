@@ -8,11 +8,11 @@ import { CONFIRM_DAYS } from "./checks.ts";
 import { validate, type Environment } from "./config.ts";
 import { confirmedFile, readConfirmed, saveConfirmed } from "./confirmed.ts";
 import { formatCompare, type Side } from "./format.ts";
-import { keyGuide } from "./guide.ts";
+import { TWO_KEYS, keyGuide } from "./guide.ts";
 import { formatText, preflight, version, type Config, type Mode } from "./index.ts";
 import { checkKey } from "./key.ts";
 import { resolvePath, secretStore } from "./secrets.ts";
-import { compare, snapshot } from "./snapshot.ts";
+import { CANNOT_READ, compare, snapshot } from "./snapshot.ts";
 import { createClient } from "./stripe.ts";
 
 const HELP = `stripe-preflight ${version}
@@ -25,6 +25,9 @@ Usage
   stripe-preflight init             write a config from what the account has now
   stripe-preflight compare <a> <b>  show where two environments in the config differ, such as sandbox and live
   stripe-preflight keys             show which Stripe key to create for each environment, and where
+
+Each mode uses two keys: a setup key for check and apply, and a site key for your server.
+The first run with a setup environment asks for both, in order, and says what your server needs.
 
 Stripe's API doesn't provide some Dashboard settings, such as customer emails and team access.
 The report lists them with a link. At a terminal you can also record that you checked them: optional,
@@ -70,11 +73,18 @@ function pickEnv(config: Config, name: string): Environment {
 
 type Flags = { "key-file"?: string; "key-var"?: string; expect?: string; sandbox?: boolean };
 
-/** Where a run gets its key: the flags, the environment, the shell, and a way to ask for one. */
-type KeySource = { flags: Flags; env?: Environment; config?: Config; dir: string; cwd: string; vars: NodeJS.ProcessEnv; ask?: Ask; err: (text: string) => void; hasEnvs?: boolean };
+/**
+ * Where a run gets its key: the flags, the environment, the shell, and a way to ask for one. step numbers the
+ * question when the run asks for both keys; with step 2, an empty answer skips it and keyFor returns undefined.
+ */
+type KeySource = { flags: Flags; env?: Environment; config?: Config; dir: string; cwd: string; vars: NodeJS.ProcessEnv; ask?: Ask; err: (text: string) => void; hasEnvs?: boolean; step?: 1 | 2 };
+
+type Key = { key: string; file?: string; expect?: Mode; sandbox: boolean };
 
 /** The key and mode for a run: flags first, then the environment, then STRIPE_SECRET_KEY. */
-async function keyFor({ flags, env, config, dir, cwd, vars, ask, err, hasEnvs = false }: KeySource) {
+async function keyFor(source: KeySource & { step?: 1 }): Promise<Key>;
+async function keyFor(source: KeySource): Promise<Key | undefined>;
+async function keyFor({ flags, env, config, dir, cwd, vars, ask, err, hasEnvs = false, step }: KeySource): Promise<Key | undefined> {
   const name = flags["key-var"] ?? env?.keyVar ?? "STRIPE_SECRET_KEY";
   const shown = flags["key-file"] ?? env?.keyFile;
   const file = flags["key-file"] ? resolvePath(flags["key-file"], cwd) : env?.keyFile ? resolvePath(env.keyFile, dir) : undefined;
@@ -85,12 +95,20 @@ async function keyFor({ flags, env, config, dir, cwd, vars, ask, err, hasEnvs = 
     if (!ask) {
       throw new Error(`Key file not found: ${shown}. Run this in a terminal to paste the key, or create the file with the line ${name}=... stripe-preflight keys shows which key to create.`);
     }
-    // At a terminal, say which key to make, then ask for it and save it, so nobody has to make the file by hand.
+    // At a terminal, say which key this is and how to make it, then ask for it and save it, so nobody makes the file by hand.
+    const role = env ? (env.site ? "site" : "setup") : undefined;
+    const intro =
+      role === "setup"
+        ? `${step === 1 ? "Step 1 of 2, the setup key" : "The setup key"}: stripe-preflight uses it for check and apply, and your site never sees it.${step === 1 ? " The site key comes after the report." : ""}`
+        : role === "site"
+          ? `${step === 2 ? "Step 2 of 2, the site key" : "The site key"}: the one your server uses, with only the permissions it needs.${step === 2 ? "" : " check and apply use a separate setup key."}`
+          : undefined;
     const guide = keyGuide(config ?? {}, env, expect, sandbox).map((line) => `  ${line}`);
-    err(`${shown} doesn't exist. Make the key first:\n${guide.join("\n")}`);
-    const kind = sandbox ? "sandbox" : expect ?? "secret";
-    const prefix = expect === "live" ? "sk_live_" : expect === "test" || sandbox ? "sk_test_" : "sk_";
-    key = (await ask(`Paste the ${kind} key (${prefix}... or rk_...), it won't show: `)).trim();
+    err([...(intro ? [intro] : []), `${shown} doesn't exist yet. Make the ${role ?? "key"}${role ? " key" : ""} first:`, ...guide].join("\n"));
+    const kind = [sandbox ? "sandbox" : expect, role].filter(Boolean).join(" ") || "secret";
+    const prefix = expect === "live" ? "live_" : expect === "test" || sandbox ? "test_" : "";
+    key = (await ask(`Paste the ${kind} key (sk_${prefix}... or rk_${prefix}...), it won't show${step === 2 ? ", Enter skips" : ""}: `)).trim();
+    if (!key && step === 2) return undefined;
     checkKey(key, { expect, sandbox });
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     // wx: never overwrite a file that appeared meanwhile. 0600: readable only by you.
@@ -165,6 +183,26 @@ async function askYes(question: string): Promise<boolean> {
   }
 }
 
+/** The site environment that goes with a setup environment: the same mode, or both sandboxes. */
+function siteFor(config: Config, env: Environment | undefined): [string, Environment] | undefined {
+  if (!env || env.site) return undefined;
+  return Object.entries(config.environments ?? {}).find(([, e]) => e.site && Boolean(e.sandbox) === Boolean(env.sandbox) && (env.sandbox || e.mode === env.mode));
+}
+
+/** After both keys: what the server needs and where each value is, never the values themselves. */
+function serverNeeds(config: Config, site: Environment, setup: Environment, dir: string): string {
+  const file = site.keyFile ? resolvePath(site.keyFile, dir) : undefined;
+  const saved = file && existsSync(file) ? parseEnv(readFileSync(file, "utf8")) : {};
+  const lines = ["Your server needs:", `  ${site.keyVar ?? "STRIPE_SECRET_KEY"}: the site key, in ${site.keyFile}`];
+  for (const name of new Set((config.webhooks ?? []).map((hook) => hook.secretName ?? "STRIPE_WEBHOOK_SECRET"))) {
+    const target = setup.webhookSecret;
+    const later = !target ? "apply prints it once, when it creates the webhook" : "file" in target ? `apply adds it to ${target.file} when it creates the webhook` : "apply sends it to your command when it creates the webhook";
+    lines.push(`  ${name}: ${saved[name] ? `in ${site.keyFile}` : later}`);
+  }
+  if (setup.mode === "live" && !setup.sandbox) lines.push(`When setup is done, delete the setup key in the Dashboard and ${setup.keyFile}.`);
+  return lines.join("\n");
+}
+
 const confirmOf = (io: Io) => io.confirm ?? (process.stdin.isTTY && process.stderr.isTTY ? askYes : undefined);
 
 /** A path under your home folder written with ~, as people type it. */
@@ -224,7 +262,11 @@ async function run(args: string[], io: Io): Promise<number> {
 
   const { config, dir, file: configFile } = await loadConfig(values.config, cwd);
   const env = values.env === undefined ? undefined : pickEnv(config, values.env);
-  const { key, expect, sandbox } = await keyFor({ flags: values, env, config, dir, cwd, vars, ask: askOf(io), err: errOf(io), hasEnvs: Boolean(config.environments) && !env });
+  const ask = askOf(io);
+  // A setup environment whose site key file is missing: at a terminal the run asks for that key too, after the report.
+  const site = values.json || values["key-file"] || !ask ? undefined : siteFor(config, env);
+  const siteMissing = Boolean(site?.[1].keyFile && !existsSync(resolvePath(site[1].keyFile, dir)));
+  const { key, expect, sandbox } = await keyFor({ flags: values, env, config, dir, cwd, vars, ask, err: errOf(io), hasEnvs: Boolean(config.environments) && !env, ...(siteMissing && { step: 1 as const }) });
   let storeSecret;
   if (command === "apply" && env?.webhookSecret) {
     const names = (config.webhooks ?? []).map((hook) => hook.secretName ?? "STRIPE_WEBHOOK_SECRET");
@@ -246,24 +288,38 @@ async function run(args: string[], io: Io): Promise<number> {
     only: values.only?.split(",").map((name) => name.trim()).filter(Boolean),
     strict: values.strict,
     storeSecret,
-    // Only an environment says whose key this is. Without one, a restricted key counts as the app's, as before.
+    // Only an environment says which key this is. Without one, a restricted key counts as the site key, as before.
     site: env ? Boolean(env.site) : undefined,
     confirmed: readConfirmed(store, scope),
     fetch: io.fetch,
   });
   out(values.json ? JSON.stringify(report, null, 2) : formatText(report));
-  const ask = values.json ? undefined : confirmOf(io);
+  const confirm = values.json ? undefined : confirmOf(io);
   const open = report.results.flatMap((r) => (r.status === "todo" && r.confirm ? [r.confirm] : []));
-  if (ask && open.length) {
+  if (confirm && open.length) {
     const err = errOf(io);
     err(`\nStripe's API doesn't provide these, so the tool can't detect them. Record the ones you've checked?`);
     err(`Optional: y saves today's date on this machine as your record for ${CONFIRM_DAYS} days, Enter skips.`);
     const done: string[] = [];
-    for (const { step, label } of open) if (await ask(`  ${label} (y/N) `)) done.push(step);
+    for (const { step, label } of open) if (await confirm(`  ${label} (y/N) `)) done.push(step);
     if (done.length) {
       saveConfirmed(store, scope, done, new Date().toISOString().slice(0, 10));
       err(`Recorded in ${tilde(store)}.`);
     }
+  }
+  if (site && siteMissing && env) {
+    const [name, siteEnv] = site;
+    const err = errOf(io);
+    err("");
+    const siteKey = await keyFor({ flags: { "key-var": values["key-var"] }, env: siteEnv, config, dir, cwd, vars, ask, err, step: 2 });
+    if (!siteKey) {
+      err(`Skipped. When you have the site key: stripe-preflight --env ${name} --only permissions`);
+      return report.ok ? 0 : 1;
+    }
+    const siteReport = await preflight(config, { key: siteKey.key, expect: siteKey.expect, sandbox: siteKey.sandbox, only: ["permissions"], site: true, fetch: io.fetch });
+    out(`\n${formatText(siteReport)}`);
+    err(`\n${serverNeeds(config, siteEnv, env, dir)}`);
+    return report.ok && siteReport.ok ? 0 : 1;
   }
   return report.ok ? 0 : 1;
 }
@@ -345,8 +401,9 @@ async function compareEnvs(values: Values, positionals: string[], cwd: string, v
     }),
   );
   const [a, b] = sides as [(typeof sides)[0], (typeof sides)[0]];
-  const diffs = compare(a.snap.config, b.snap.config, [a.name, b.name]);
-  const side = (s: typeof a): Side => ({ name: s.name, key: s.key, sandbox: s.sandbox, notes: s.snap.notes });
+  const diffs = compare(a.snap.config, b.snap.config, [a.name, b.name], [a.snap.unreadable, b.snap.unreadable]);
+  // An area a key cannot read is already a SKIP line, so its note would say it twice.
+  const side = (s: typeof a): Side => ({ name: s.name, key: s.key, sandbox: s.sandbox, notes: s.snap.notes.filter((n) => !s.snap.unreadable.some((w) => n === `${w}: ${CANNOT_READ}`)) });
   (io.out ?? console.log)(
     values.json
       ? JSON.stringify({ version, sides: [side(a), side(b)], differences: diffs }, null, 2)
@@ -355,7 +412,7 @@ async function compareEnvs(values: Values, positionals: string[], cwd: string, v
   return diffs.some((d) => d.status === "diff") ? 1 : 0;
 }
 
-/** Says which key to create for each environment, or for check and the app when the config names none. Needs no key. */
+/** Says which key to create for each environment, or the setup and site key when the config names none. Needs no key. */
 async function keys(values: Values, positionals: string[], cwd: string, io: Io): Promise<number> {
   if (positionals.length > 1) throw new Error("keys takes no other arguments. Pick one environment with --env.");
   const { config, dir } = await loadConfig(values.config, cwd);
@@ -363,14 +420,14 @@ async function keys(values: Values, positionals: string[], cwd: string, io: Io):
   const indent = (lines: string[]) => lines.map((line) => `  ${line}`);
   const blocks = Object.entries(envs).map(([name, env]) => {
     const kind = env.sandbox ? "sandbox " : env.mode ? `${env.mode} ` : "";
-    const what = env.site ? `the app's ${kind}key` : `a ${kind}key for check and apply`;
+    const what = env.site ? `the ${kind}site key, for your server` : `the ${kind}setup key, for check and apply`;
     const where = !env.keyFile ? "read from the shell" : `${env.keyFile} (${existsSync(resolvePath(env.keyFile, dir)) ? "saved" : "not created yet"})`;
     return [`${name}: ${what}, ${where}`, ...indent(keyGuide(config, env, env.mode, env.sandbox))].join("\n");
   });
   if (!blocks.length) {
-    blocks.push(["For check and apply:", ...indent(keyGuide(config, undefined))].join("\n"));
-    if (config.permissions) blocks.push(["For the app:", ...indent(keyGuide(config, { site: true }))].join("\n"));
+    blocks.push(["The setup key, for check and apply:", ...indent(keyGuide(config, undefined))].join("\n"));
+    if (config.permissions) blocks.push(["The site key, for your server:", ...indent(keyGuide(config, { site: true }))].join("\n"));
   }
-  (io.out ?? console.log)(blocks.join("\n\n"));
+  (io.out ?? console.log)([TWO_KEYS, ...blocks].join("\n\n"));
   return 0;
 }

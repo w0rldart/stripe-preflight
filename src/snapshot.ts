@@ -10,17 +10,21 @@ export type Snapshot = {
   config: Config;
   /** What could not be read, or was left out, one line each. */
   notes: string[];
+  /** The areas this key may not read, such as "webhooks". compare skips them rather than call them different. */
+  unreadable: string[];
 };
 
 const KEY_FIELD = "preflight_key";
+export const CANNOT_READ = "this key cannot read it";
 
 /** Reads, or returns undefined with a note when this key may not read it. */
-async function readable<T>(what: string, notes: string[], read: () => Promise<T>): Promise<T | undefined> {
+async function readable<T>(what: string, notes: string[], read: () => Promise<T>, unreadable?: string[]): Promise<T | undefined> {
   try {
     return await read();
   } catch (err) {
     if (err instanceof StripeApiError && err.status === 403) {
-      notes.push(`${what}: this key cannot read it`);
+      notes.push(`${what}: ${CANNOT_READ}`);
+      unreadable?.push(what);
       return undefined;
     }
     throw err;
@@ -34,9 +38,10 @@ function compact<T extends object>(obj: T): T {
 
 export async function snapshot(client: Client, key: KeyInfo, sandbox: boolean): Promise<Snapshot> {
   const notes: string[] = [];
+  const unreadable: string[] = [];
   const config: Config = {};
 
-  const account = await readable("account", notes, () => client.get("/v1/account"));
+  const account = await readable("account", notes, () => client.get("/v1/account"), unreadable);
   if (account) {
     const profile = account.business_profile ?? {};
     // A sandbox keeps its own public details, so only its country says anything about the live account.
@@ -47,7 +52,7 @@ export async function snapshot(client: Client, key: KeyInfo, sandbox: boolean): 
     );
   }
 
-  const endpoints = await readable("webhooks", notes, () => client.list("/v1/webhook_endpoints"));
+  const endpoints = await readable("webhooks", notes, () => client.list("/v1/webhook_endpoints"), unreadable);
   if (endpoints?.length) {
     config.webhooks = endpoints.map((e): WebhookSpec =>
       compact({ url: e.url, events: e.enabled_events ?? [], apiVersion: e.api_version, description: e.description }),
@@ -56,14 +61,14 @@ export async function snapshot(client: Client, key: KeyInfo, sandbox: boolean): 
     if (disabled.length) notes.push(`webhooks: disabled in Stripe, ${disabled.join(", ")}`);
   }
 
-  const configs = await readable("payment methods", notes, () => client.list("/v1/payment_method_configurations"));
+  const configs = await readable("payment methods", notes, () => client.list("/v1/payment_method_configurations"), unreadable);
   const pmc = configs?.find((c) => c.is_default);
   if (pmc) {
     // Each payment method is an object with a display preference; the other fields are not.
     config.paymentMethods = Object.keys(pmc).filter((m) => pmc[m]?.display_preference?.value === "on");
   }
 
-  const products = await readable("catalog", notes, () => client.list("/v1/products", { active: true }));
+  const products = await readable("catalog", notes, () => client.list("/v1/products", { active: true }), unreadable);
   if (products) {
     const keyed = products.filter((p) => p.metadata?.[KEY_FIELD]);
     const others = products.filter((p) => !p.metadata?.[KEY_FIELD]);
@@ -99,7 +104,7 @@ export async function snapshot(client: Client, key: KeyInfo, sandbox: boolean): 
 
   if (key.restricted) config.permissions = await permissionsOf(client, notes);
 
-  return { name: account?.business_profile?.name || account?.settings?.dashboard?.display_name || account?.id || "this account", config, notes };
+  return { name: account?.business_profile?.name || account?.settings?.dashboard?.display_name || account?.id || "this account", config, notes, unreadable };
 }
 
 /** The price's lookup key, or one made from the product key, currency and interval, unique in the catalog. */
@@ -132,14 +137,22 @@ export type Difference = { area: string; status: "same" | "diff" | "skip"; messa
 
 const list = (items: string[]) => items.join(", ") || "none";
 
-/** Where two snapshots differ, area by area. Public details count only when neither side is a sandbox. */
-export function compare(a: Config, b: Config, names: [string, string]): Difference[] {
+/**
+ * Where two snapshots differ, area by area. Public details count only when neither side is a sandbox.
+ * An area either key may not read is skipped: a site key sees no webhooks, which says nothing about the account.
+ */
+export function compare(a: Config, b: Config, names: [string, string], unreadable: [string[], string[]] = [[], []]): Difference[] {
   const [an, bn] = names;
   const out: Difference[] = [];
+  const blind = (what: string, area: string) => {
+    const who = names.filter((_, i) => unreadable[i]?.includes(what));
+    if (who.length) out.push({ area, status: "skip", message: `${who.join(" and ")}: ${CANNOT_READ}` });
+    return who.length > 0;
+  };
   const only = (what: string, inA: string[], inB: string[]) =>
     strings([inA.length > 0 && `${what} only in ${an}: ${inA.join(", ")}`, inB.length > 0 && `${what} only in ${bn}: ${inB.join(", ")}`]);
 
-  if (a.account && b.account) {
+  if (!blind("account", "account") && a.account && b.account) {
     const fields = ["country", "businessName", "supportEmail", "url"] as const;
     const wrong = fields
       .filter((f) => f in a.account! && f in b.account! && a.account![f] !== b.account![f])
@@ -149,7 +162,7 @@ export function compare(a: Config, b: Config, names: [string, string]): Differen
 
   const ha = a.webhooks ?? [];
   const hb = b.webhooks ?? [];
-  if (ha.length || hb.length) {
+  if (!blind("webhooks", "webhook") && (ha.length || hb.length)) {
     const url = (h: WebhookSpec) => String(h.url); // A snapshot holds one URL per endpoint.
     const pairs: [WebhookSpec, WebhookSpec][] = ha.flatMap((h) => hb.filter((g) => url(g) === url(h)).map((g) => [h, g] as [WebhookSpec, WebhookSpec]));
     let loneA = ha.filter((h) => !pairs.some(([x]) => x === h));
@@ -171,7 +184,7 @@ export function compare(a: Config, b: Config, names: [string, string]): Differen
     for (const g of loneB) out.push({ area: "webhook", status: "diff", message: `only in ${bn}: ${url(g)}` });
   }
 
-  if (a.paymentMethods || b.paymentMethods) {
+  if (!blind("payment methods", "payment methods") && (a.paymentMethods || b.paymentMethods)) {
     const pa = a.paymentMethods ?? [];
     const pb = b.paymentMethods ?? [];
     const problems = only("on", pa.filter((m) => !pb.includes(m)), pb.filter((m) => !pa.includes(m)));
@@ -180,7 +193,7 @@ export function compare(a: Config, b: Config, names: [string, string]): Differen
 
   const ca = a.catalog?.products ?? [];
   const cb = b.catalog?.products ?? [];
-  if (ca.length || cb.length) {
+  if (!blind("catalog", "catalog") && (ca.length || cb.length)) {
     const price = (p: PriceSpec) => `${p.currency.toUpperCase()} ${p.unitAmount}${p.interval ? `/${p.interval}` : ""}`;
     for (const p of ca) {
       const q = cb.find((x) => x.key === p.key);
@@ -200,11 +213,16 @@ export function compare(a: Config, b: Config, names: [string, string]): Differen
   }
 
   if (a.permissions && b.permissions) {
-    const show = (perms: Record<string, Access>) => Object.entries(perms).map(([r, x]) => `${r} ${x}`);
-    const pa = show(a.permissions);
-    const pb = show(b.permissions);
-    const problems = only("permissions", pa.filter((x) => !pb.includes(x)), pb.filter((x) => !pa.includes(x)));
-    out.push(problems.length ? { area: "permissions", status: "diff", message: problems.join("; ") } : { area: "permissions", status: "same", message: list(pa) });
+    const pa = a.permissions;
+    const pb = b.permissions;
+    const show = (perms: Record<string, Access>, keys: string[]) => keys.map((r) => `${r} ${perms[r]}`);
+    const both = Object.keys(pa).filter((r) => r in pb);
+    // One line per resource: what only one side has, and the same resource at a different level.
+    const problems = [
+      ...only("permissions", show(pa, Object.keys(pa).filter((r) => !(r in pb))), show(pb, Object.keys(pb).filter((r) => !(r in pa)))),
+      ...both.filter((r) => pa[r] !== pb[r]).map((r) => `${r}: ${pa[r]} in ${an}, ${pb[r]} in ${bn}`),
+    ];
+    out.push(problems.length ? { area: "permissions", status: "diff", message: problems.join("; ") } : { area: "permissions", status: "same", message: list(show(pa, Object.keys(pa))) });
   } else if (a.permissions || b.permissions) {
     out.push({ area: "permissions", status: "skip", message: "compared only when both sides use a restricted key" });
   }

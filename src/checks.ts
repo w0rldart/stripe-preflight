@@ -37,7 +37,7 @@ export type Context = {
   secrets: Secret[];
   /** Stores a secret and says where it went, such as "in .dev.vars as STRIPE_WEBHOOK_SECRET". */
   storeSecret?: (secret: Secret) => Promise<string>;
-  /** The key is the app's own (true) or a setup key (false). Unknown when undefined. */
+  /** The key is the site key (true) or the setup key (false). Unknown when undefined. */
   site?: boolean;
   /** Dashboard steps you confirmed by hand, by step, as YYYY-MM-DD. */
   confirmed: Record<string, string>;
@@ -52,6 +52,9 @@ const TAG = { stripe_preflight: "1" };
 function link(path: string, ctx: Context, perMode = false): string {
   return `https://dashboard.stripe.com/${perMode && ctx.key.mode === "test" ? "test/" : ""}${path}`;
 }
+
+/** What to run when a check needs the site key and this run has the setup key. */
+const SITE_KEY_FIX = "Run check with the site key: an environment with site: true.";
 
 const strings = (items: unknown[]): string[] => items.filter((x): x is string => typeof x === "string");
 
@@ -239,13 +242,13 @@ export const permissions: Check = async (config, ctx) => {
         area,
         status: "skip",
         message: "a secret key has every permission",
-        fix: "Run check with the app's restricted key to test what it can do.",
+        fix: "Run check with the site key to test what it can do.",
       },
     ];
   }
   if (ctx.site === false) {
-    // A setup key is restricted too, but passing says nothing about the key the app uses.
-    return [{ area, status: "skip", message: "this run uses a setup key", fix: "Run check with the app's key: an environment with site: true." }];
+    // A setup key is restricted too, but passing says nothing about the site key.
+    return [{ area, status: "skip", message: "this run uses the setup key", fix: SITE_KEY_FIX }];
   }
   const missing: string[] = [];
   const odd: string[] = [];
@@ -321,10 +324,10 @@ export const dashboard: Check = async (config, ctx) => {
     const todo = (message: string): Result => ({ area: "dashboard", status: "todo", message, details: [url] });
     if (item === "restrictedKey") {
       if (ctx.site === false) {
-        // A setup key says nothing about the app's key, so this waits for a run with that key, as the permissions check does.
-        results.push({ area: "dashboard", status: "skip", message: "A restricted key for the app: this run uses a setup key", fix: "Run check with the app's key: an environment with site: true." });
+        // The setup key says nothing about the site key, so this waits for a run with that key, as the permissions check does.
+        results.push({ area: "dashboard", status: "skip", message: "Site key: this run uses the setup key", fix: SITE_KEY_FIX });
       } else if (ctx.key.restricted) {
-        results.push({ area: "dashboard", status: "pass", message: "A restricted key for the app: this run uses one" });
+        results.push({ area: "dashboard", status: "pass", message: "Site key: this run uses it" });
       } else {
         results.push(todo(step.label));
       }

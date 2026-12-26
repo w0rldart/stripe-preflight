@@ -10,7 +10,7 @@ const LABEL: Record<Status, string> = { pass: "PASS ", fail: "FAIL ", warn: "WAR
 export function formatText(report: Report): string {
   const { key } = report;
   const lines = [
-    `stripe-preflight ${report.version}: ${report.sandbox ? "sandbox" : `${key.mode} mode`}, ${key.restricted ? "restricted" : "secret"} key${report.applied ? ", applying" : ""}`,
+    `stripe-preflight ${report.version}: ${report.sandbox ? "sandbox" : `${key.mode} mode`}, ${report.role ? `${report.role} key (${key.type})` : `${key.restricted ? "restricted" : "secret"} key`}${report.applied ? ", applying" : ""}`,
     "",
   ];
   const width = Math.max(8, ...report.results.map((r) => r.area.length)) + 2;

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatText, preflight, type Config, type ProductSpec, type Report } from "../src/index.ts";
 import { encode } from "../src/stripe.ts";
+import { compare } from "../src/snapshot.ts";
 
 type Request = { method: string; path: string; query: URLSearchParams; body: URLSearchParams };
 type Route = (req: Request) => [number, unknown] | undefined;
@@ -297,17 +298,17 @@ test("permissions: probes each resource and names what Stripe asks for", async (
   assert.equal(stripe.calls.find((c) => c.path === "/v1/products")?.query.get("limit"), "1");
 });
 
-test("a setup key passes neither the permissions check nor the restricted-key step; the app's key does", async () => {
+test("the setup key passes neither the permissions check nor the site-key step; the site key does", async () => {
   const stripe = () => fakeStripe(on("GET", "/v1/account", 200, { id: "acct_1", business_profile: {} }), on("POST", "/v1/refunds", 400, { error: { message: "Received unknown parameter: preflight_probe" } }));
   const config: Config = { permissions: { refunds: "write" }, dashboard: ["restrictedKey"] };
   const view = (report: Report) => report.results.filter((r) => r.area === "permissions" || r.area === "dashboard").map((r) => [r.area, r.status, r.message]);
   assert.deepEqual(view(await run(config, stripe(), "rk_live_x", { site: false })), [
-    ["permissions", "skip", "this run uses a setup key"],
-    ["dashboard", "skip", "A restricted key for the app: this run uses a setup key"],
+    ["permissions", "skip", "this run uses the setup key"],
+    ["dashboard", "skip", "Site key: this run uses the setup key"],
   ]);
   assert.deepEqual(view(await run(config, stripe(), "rk_live_x", { site: true })), [
     ["permissions", "pass", "refunds write"],
-    ["dashboard", "pass", "A restricted key for the app: this run uses one"],
+    ["dashboard", "pass", "Site key: this run uses it"],
   ]);
 });
 
@@ -358,12 +359,12 @@ test("dashboard: branding and the restricted key pass when the account and the k
   assert.deepEqual(view(await run(named, fakeStripe(on("GET", "/v1/account", 200, branded)), "rk_test_x", only)), [
     ["todo", "Public details: terms of service URL (Stripe's API doesn't provide this)"],
     ["pass", "Branding: icon and colour #c25e3c set"],
-    ["pass", "A restricted key for the app: this run uses one"],
+    ["pass", "Site key: this run uses it"],
   ]);
   assert.deepEqual(view(await run({ dashboard: [...dashboard] }, fakeStripe(on("GET", "/v1/account", 200, plain)), "sk_test_x", only)), [
     ["todo", "Public details: business name, support email, terms of service URL (Stripe's API doesn't provide this)"],
     ["todo", "Branding: missing icon or logo and brand colour, for Checkout and emails"],
-    ["todo", "A restricted key for the app, with only the permissions it needs"],
+    ["todo", "A site key, with only the permissions your site needs"],
   ]);
   const sandbox = await run({ dashboard: ["publicDetails"] }, fakeStripe(), "sk_test_x", { ...only, sandbox: true });
   assert.deepEqual(view(sandbox), [["todo", "Public details: terms of service URL (Stripe's API doesn't provide this)"]]);
@@ -400,6 +401,20 @@ test("dashboard: branding names its image files, so an old logo shows", async ()
   const [r] = results(await run({ dashboard: ["branding"] }, stripe, "rk_test_x", { only: ["dashboard"] }), "dashboard");
   assert.equal(r?.message, "Branding: icon, logo and colour #87564a set");
   assert.deepEqual(r?.details, ["icon: shop-icon.png, uploaded 26 Dec 2026"]);
+});
+
+test("compare: skips what a key cannot read, and names a permission at another level", () => {
+  const sandbox: Config = { webhooks: [{ url: URL_, events: EVENTS }], paymentMethods: ["card"], permissions: { refunds: "write", prices: "write", customers: "write" } };
+  const live: Config = { permissions: { refunds: "write", prices: "read" } };
+  const diffs = compare(sandbox, live, ["sandbox-site", "live-site"], [[], ["webhooks", "payment methods"]]);
+  assert.deepEqual(
+    diffs.map((d) => [d.area, d.status, d.message]),
+    [
+      ["webhook", "skip", "live-site: this key cannot read it"],
+      ["payment methods", "skip", "live-site: this key cannot read it"],
+      ["permissions", "diff", "permissions only in sandbox-site: customers write; prices: write in sandbox-site, read in live-site"],
+    ],
+  );
 });
 
 test("pages through long lists", async () => {

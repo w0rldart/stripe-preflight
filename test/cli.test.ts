@@ -155,7 +155,7 @@ test("--env takes the key file and mode from the config, relative to the config'
   assert.match((await run(["--env", "staging"])).err, /No environment "staging"\. Known: live, local/);
   const local = await run(["--env", "local"]);
   assert.equal(local.code, 1);
-  assert.match(local.out, /^stripe-preflight 0\.1\.0: sandbox, secret key$/m);
+  assert.match(local.out, /^stripe-preflight 0\.1\.0: sandbox, setup key \(sk_test\)$/m);
   // A flag still wins over the environment.
   assert.match((await run(["--env", "local", "--key-file", "missing.env"])).err, /Key file not found: missing\.env/);
 });
@@ -327,15 +327,18 @@ test("a missing key file: at a terminal it asks for the key, checks it and saves
   assert.equal(refused.code, 2);
   assert.match(refused.err, /Expected a live key, but this is a sk_test key/);
   assert.equal(existsSync(join(wrong.cwd, "keys/live.env")), false);
-  assert.equal(asked[0], "Paste the live key (sk_live_... or rk_...), it won't show: ");
-  // Before asking, it says which key to make and where.
-  assert.match(refused.err, /^keys\/live\.env doesn't exist\. Make the key first:\n  In the Stripe Dashboard, live mode: https:\/\/dashboard\.stripe\.com\/apikeys\n  Click Create secret key and pick Full access, except sensitive operations\./);
+  assert.equal(asked[0], "Paste the live setup key (sk_live_... or rk_live_...), it won't show: ");
+  // Before asking, it says which of the two keys this is, how to make it and where.
+  assert.match(
+    refused.err,
+    /^The setup key: stripe-preflight uses it for check and apply, and your site never sees it\.\nkeys\/live\.env doesn't exist yet\. Make the setup key first:\n  In the Stripe Dashboard, live mode: https:\/\/dashboard\.stripe\.com\/apikeys\n  Click Create secret key, pick "Full access, except sensitive operations" and name it "stripe-preflight setup"\./,
+  );
   assert.match(refused.err, /When setup is done, delete the key in the Dashboard/);
 
   const right = shop(config);
   const res = await right.run(["--env", "live", "--only", "webhooks"], { ask: answer("  sk_live_abc\n") });
   assert.match(res.err, /^Saved to keys\/live\.env, readable only by you\.$/m);
-  assert.match(res.out, /^stripe-preflight 0\.1\.0: live mode, secret key$/m);
+  assert.match(res.out, /^stripe-preflight 0\.1\.0: live mode, setup key \(sk_live\)$/m);
   assert.equal(readFileSync(join(right.cwd, "keys/live.env"), "utf8"), "STRIPE_SECRET_KEY=sk_live_abc\n");
   if (process.platform !== "win32") assert.equal(statSync(join(right.cwd, "keys/live.env")).mode & 0o777, 0o600);
 
@@ -349,7 +352,39 @@ test("a missing key file: at a terminal it asks for the key, checks it and saves
   assert.match((await quiet.run(["--env", "live"])).err, /Key file not found: keys\/live\.env\. Run this in a terminal to paste the key, or create the file with the line STRIPE_SECRET_KEY=\.\.\. stripe-preflight keys shows which key to create\./);
 });
 
-test("keys: says which key to create for each environment, with the app's permissions", async () => {
+test("a setup run whose site key is missing asks for it after the report, and says what the server needs", async () => {
+  const config = {
+    environments: { live: { mode: "live", keyFile: "keys/live.env" }, site: { mode: "live", keyFile: "keys/site.env", site: true } },
+    webhooks: [{ url: URL_, events: EVENTS }],
+    deliveries: false,
+  };
+  const { run, cwd } = shop(config);
+  mkdirSync(join(cwd, "keys"));
+  writeFileSync(join(cwd, "keys/live.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
+  const asked: string[] = [];
+  const res = await run(["--env", "live"], { ask: async (q) => (asked.push(q), "rk_live_site") });
+  assert.deepEqual(asked, ["Paste the live site key (sk_live_... or rk_live_...), it won't show, Enter skips: "]);
+  assert.match(res.err, /^Step 2 of 2, the site key: the one your server uses, with only the permissions it needs\.\nkeys\/site\.env doesn't exist yet\. Make the site key first:/m);
+  assert.match(res.out, /\n\nstripe-preflight 0\.1\.0: live mode, site key \(rk_live\)\n/);
+  assert.match(
+    res.err,
+    /Your server needs:\n  STRIPE_SECRET_KEY: the site key, in keys\/site\.env\n  STRIPE_WEBHOOK_SECRET: apply prints it once, when it creates the webhook\nWhen setup is done, delete the setup key in the Dashboard and keys\/live\.env\./,
+  );
+  assert.equal(readFileSync(join(cwd, "keys/site.env"), "utf8"), "STRIPE_SECRET_KEY=rk_live_site\n");
+
+  // Once both keys exist, a setup run asks nothing. An empty answer skips the site key.
+  asked.length = 0;
+  await run(["--env", "live"], { ask: async (q) => (asked.push(q), "never used") });
+  assert.deepEqual(asked, []);
+  const fresh = shop(config);
+  mkdirSync(join(fresh.cwd, "keys"));
+  writeFileSync(join(fresh.cwd, "keys/live.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
+  const skipped = await fresh.run(["--env", "live"], { ask: async () => "" });
+  assert.match(skipped.err, /Skipped\. When you have the site key: stripe-preflight --env site --only permissions/);
+  assert.equal(existsSync(join(fresh.cwd, "keys/site.env")), false);
+});
+
+test("keys: says which key to create for each environment, with the site key's permissions", async () => {
   const config = {
     environments: {
       sandbox: { sandbox: true, keyFile: "keys/test.env" },
@@ -362,41 +397,43 @@ test("keys: says which key to create for each environment, with the app's permis
   const { run, cwd } = shop(config);
   mkdirSync(join(cwd, "keys"));
   writeFileSync(join(cwd, "keys/test.env"), "STRIPE_SECRET_KEY=sk_test_x\n");
-  const setup = "Click Create secret key and pick Full access, except sensitive operations. It covers what check and apply need, and it cannot move money out.";
+  const setup = 'Click Create secret key, pick "Full access, except sensitive operations" and name it "stripe-preflight setup".\n  It covers what check and apply need, and it cannot move money out.';
   const res = await run(["keys"], { fetch: undefined });
   assert.equal(res.code, 0);
   assert.equal(
     res.out,
     [
-      "sandbox: a sandbox key for check and apply, keys/test.env (saved)",
+      "Each mode uses two keys. The setup key lets stripe-preflight check and set up the account; delete a live one when setup is done. The site key is the one your server uses, with only the permissions it needs. Stripe calls both secret keys.",
+      "",
+      "sandbox: the sandbox setup key, for check and apply, keys/test.env (saved)",
       "  Open the sandbox in the Stripe Dashboard, then Developers, API keys.",
       `  ${setup}`,
       "",
-      "live: a live key for check and apply, keys/live.env (not created yet)",
+      "live: the live setup key, for check and apply, keys/live.env (not created yet)",
       "  In the Stripe Dashboard, live mode: https://dashboard.stripe.com/apikeys",
       `  ${setup}`,
       "  When setup is done, delete the key in the Dashboard. The next run asks for a new one.",
       "",
-      "app: the app's live key, keys/app.env (not created yet)",
+      "app: the live site key, for your server, keys/app.env (not created yet)",
       "  In the Stripe Dashboard, live mode: https://dashboard.stripe.com/apikeys",
       "  Click Create secret key (older accounts: Create restricted key), pick Custom permissions and set:",
       "    Checkout Sessions: Write",
-      "    Refunds: Write",
+      "    Charges and Refunds: Write",
       "    Products: Read",
-      "  Leave everything else at None, and name it after the app.",
+      "  Leave everything else at None, and name it after your site.",
     ].join("\n"),
   );
-  assert.match((await run(["keys", "--env", "app"])).out, /^app: the app's live key/);
+  assert.match((await run(["keys", "--env", "app"])).out, /\n\napp: the live site key, for your server/);
   assert.match((await run(["keys", "--env", "nope"])).err, /No environment "nope"\. Known: sandbox, live, app/);
 
   // A key file missing at the terminal shows the same steps before asking.
   const asked: string[] = [];
   const res2 = await run(["--env", "app", "--only", "permissions"], { ask: async (q) => (asked.push(q), "nope") });
-  assert.match(res2.err, /keys\/app\.env doesn't exist\. Make the key first:\n[\s\S]*    Checkout Sessions: Write\n    Refunds: Write\n    Products: Read/);
+  assert.match(res2.err, /^The site key: the one your server uses, with only the permissions it needs\. check and apply use a separate setup key\.\nkeys\/app\.env doesn't exist yet\. Make the site key first:\n[\s\S]*    Checkout Sessions: Write\n    Charges and Refunds: Write\n    Products: Read/);
 
   // Without environments: both recipes.
   const bare = shop({ permissions: { refunds: "write" }, deliveries: false });
   const both = (await bare.run(["keys"])).out;
-  assert.match(both, /^For check and apply:\n  In the Stripe Dashboard: https:\/\/dashboard\.stripe\.com\/apikeys\n/);
-  assert.match(both, /\n\nFor the app:\n[\s\S]*    Refunds: Write\n/);
+  assert.match(both, /^Each mode uses two keys\.[^\n]*\n\nThe setup key, for check and apply:\n  In the Stripe Dashboard: https:\/\/dashboard\.stripe\.com\/apikeys\n/);
+  assert.match(both, /\n\nThe site key, for your server:\n[\s\S]*    Charges and Refunds: Write\n/);
 });

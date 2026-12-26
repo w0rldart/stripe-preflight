@@ -51,7 +51,7 @@ export const DASHBOARD = {
     path: "settings/team",
   },
   restrictedKey: {
-    label: "A restricted key for the app, with only the permissions it needs",
+    label: "A site key, with only the permissions your site needs",
     path: "apikeys",
     perMode: true,
   },
@@ -89,7 +89,7 @@ export type Environment = {
   keyVar?: string;
   /** Where apply stores the signing secret of a webhook it creates, instead of printing it. */
   webhookSecret?: { file: string } | { command: string };
-  /** The app's own restricted key: a missing key file and the keys command show the permissions to give it. */
+  /** The site key: the one your server uses. A missing key file and the keys command show the permissions to give it. */
   site?: boolean;
 };
 
@@ -107,7 +107,7 @@ export type Config = {
     keyField?: string;
     products: ProductSpec[];
   };
-  /** What the app's restricted key needs, for example { refunds: "write", products: "read" }. */
+  /** What the site key needs, for example { refunds: "write", products: "read" }. */
   permissions?: Record<string, Access>;
   /** Report events Stripe failed to deliver. On by default, over the last 3 days. */
   deliveries?: false | { days?: number };
