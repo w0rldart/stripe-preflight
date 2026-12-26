@@ -301,7 +301,10 @@ test("a missing key file: at a terminal it asks for the key, checks it and saves
   assert.equal(refused.code, 2);
   assert.match(refused.err, /Expected a live key, but this is a sk_test key/);
   assert.equal(existsSync(join(wrong.cwd, "keys/live.env")), false);
-  assert.match(asked[0]!, /^keys\/live\.env doesn't exist\.\nPaste the live key \(sk_live_\.\.\. or rk_\.\.\.\), it won't show: $/);
+  assert.equal(asked[0], "Paste the live key (sk_live_... or rk_...), it won't show: ");
+  // Before asking, it says which key to make and where.
+  assert.match(refused.err, /^keys\/live\.env doesn't exist\. Make the key first:\n  In the Stripe Dashboard, live mode: https:\/\/dashboard\.stripe\.com\/apikeys\n  Click Create secret key and pick Full access, except sensitive operations\./);
+  assert.match(refused.err, /When setup is done, delete the key in the Dashboard/);
 
   const right = shop(config);
   const res = await right.run(["--env", "live", "--only", "webhooks"], { ask: answer("  sk_live_abc\n") });
@@ -317,5 +320,57 @@ test("a missing key file: at a terminal it asks for the key, checks it and saves
 
   // Not at a terminal (a script, CI): it stops and says how to fix it.
   const quiet = shop(config);
-  assert.match((await quiet.run(["--env", "live"])).err, /Key file not found: keys\/live\.env\. Run this in a terminal to paste the key, or create the file with the line STRIPE_SECRET_KEY=\.\.\./);
+  assert.match((await quiet.run(["--env", "live"])).err, /Key file not found: keys\/live\.env\. Run this in a terminal to paste the key, or create the file with the line STRIPE_SECRET_KEY=\.\.\. stripe-preflight keys shows which key to create\./);
+});
+
+test("keys: says which key to create for each environment, with the app's permissions", async () => {
+  const config = {
+    environments: {
+      sandbox: { sandbox: true, keyFile: "keys/test.env" },
+      live: { mode: "live", keyFile: "keys/live.env" },
+      app: { mode: "live", keyFile: "keys/app.env", site: true },
+    },
+    permissions: { checkout_sessions: "write", refunds: "write", products: "read" },
+    deliveries: false,
+  };
+  const { run, cwd } = shop(config);
+  mkdirSync(join(cwd, "keys"));
+  writeFileSync(join(cwd, "keys/test.env"), "STRIPE_SECRET_KEY=sk_test_x\n");
+  const setup = "Click Create secret key and pick Full access, except sensitive operations. It covers what check and apply need, and it cannot move money out.";
+  const res = await run(["keys"], { fetch: undefined });
+  assert.equal(res.code, 0);
+  assert.equal(
+    res.out,
+    [
+      "sandbox: a sandbox key for check and apply, keys/test.env (saved)",
+      "  Open the sandbox in the Stripe Dashboard, then Developers, API keys.",
+      `  ${setup}`,
+      "",
+      "live: a live key for check and apply, keys/live.env (not created yet)",
+      "  In the Stripe Dashboard, live mode: https://dashboard.stripe.com/apikeys",
+      `  ${setup}`,
+      "  When setup is done, delete the key in the Dashboard. The next run asks for a new one.",
+      "",
+      "app: the app's live key, keys/app.env (not created yet)",
+      "  In the Stripe Dashboard, live mode: https://dashboard.stripe.com/apikeys",
+      "  Click Create secret key (older accounts: Create restricted key), pick Custom permissions and set:",
+      "    Checkout Sessions: Write",
+      "    Refunds: Write",
+      "    Products: Read",
+      "  Leave everything else at None, and name it after the app.",
+    ].join("\n"),
+  );
+  assert.match((await run(["keys", "--env", "app"])).out, /^app: the app's live key/);
+  assert.match((await run(["keys", "--env", "nope"])).err, /No environment "nope"\. Known: sandbox, live, app/);
+
+  // A key file missing at the terminal shows the same steps before asking.
+  const asked: string[] = [];
+  const res2 = await run(["--env", "app", "--only", "permissions"], { ask: async (q) => (asked.push(q), "nope") });
+  assert.match(res2.err, /keys\/app\.env doesn't exist\. Make the key first:\n[\s\S]*    Checkout Sessions: Write\n    Refunds: Write\n    Products: Read/);
+
+  // Without environments: both recipes.
+  const bare = shop({ permissions: { refunds: "write" }, deliveries: false });
+  const both = (await bare.run(["keys"])).out;
+  assert.match(both, /^For check and apply:\n  In the Stripe Dashboard: https:\/\/dashboard\.stripe\.com\/apikeys\n/);
+  assert.match(both, /\n\nFor the app:\n[\s\S]*    Refunds: Write\n/);
 });

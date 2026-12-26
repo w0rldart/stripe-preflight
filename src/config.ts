@@ -84,6 +84,8 @@ export type Environment = {
   keyVar?: string;
   /** Where apply stores the signing secret of a webhook it creates, instead of printing it. */
   webhookSecret?: { file: string } | { command: string };
+  /** The app's own restricted key: a missing key file and the keys command show the permissions to give it. */
+  site?: boolean;
 };
 
 export type Config = {
@@ -132,11 +134,12 @@ export function validate(input: unknown): Config {
     const at = `environments.${name}`;
     if (!env || typeof env !== "object") fail(`${at} takes an object`);
     for (const field of Object.keys(env)) {
-      if (!["mode", "sandbox", "keyFile", "keyVar", "webhookSecret"].includes(field)) fail(`${at}: unknown field "${field}"`);
+      if (!["mode", "sandbox", "keyFile", "keyVar", "webhookSecret", "site"].includes(field)) fail(`${at}: unknown field "${field}"`);
     }
     if (env.mode !== undefined && env.mode !== "test" && env.mode !== "live") fail(`${at}.mode takes "test" or "live"`);
     if (env.sandbox !== undefined && typeof env.sandbox !== "boolean") fail(`${at}.sandbox takes true or false`);
     if (env.sandbox && env.mode === "live") fail(`${at}: a sandbox has test keys only, so it cannot be live`);
+    if (env.site !== undefined && typeof env.site !== "boolean") fail(`${at}.site takes true or false`);
     if (env.keyFile !== undefined && !isText(env.keyFile)) fail(`${at}.keyFile takes a file path`);
     if (env.keyVar !== undefined && !isVarName(env.keyVar)) fail(`${at}.keyVar takes a variable name`);
     const target = env.webhookSecret;

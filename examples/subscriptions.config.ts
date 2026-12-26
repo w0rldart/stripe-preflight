@@ -10,7 +10,7 @@ export default {
     },
     live: { mode: "live", keyFile: "~/.config/stripe/app-live.env", webhookSecret: { file: ".env.production.local" } },
     // The restricted key the app uses: stripe-preflight --env app --only permissions
-    app: { mode: "live", keyFile: "~/.config/stripe/app-restricted.env" },
+    app: { mode: "live", keyFile: "~/.config/stripe/app-restricted.env", site: true },
   },
   account: { country: "CH", businessName: "Example App", supportEmail: "support@app.example", url: "https://app.example" },
   webhooks: [

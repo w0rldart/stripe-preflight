@@ -10,7 +10,7 @@ export default {
       webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" },
     },
     // The restricted key the Worker uses: stripe-preflight --env site --only permissions
-    site: { mode: "live", keyFile: "~/.config/stripe/shop-site.env" },
+    site: { mode: "live", keyFile: "~/.config/stripe/shop-site.env", site: true },
   },
   account: { country: "ES", businessName: "Example Shop", supportEmail: "hello@shop.example" },
   webhooks: [

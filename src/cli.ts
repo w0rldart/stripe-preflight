@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs, parseEnv } from "node:util";
 import { validate, type Environment } from "./config.ts";
 import { formatCompare, type Side } from "./format.ts";
+import { keyGuide } from "./guide.ts";
 import { formatText, preflight, version, type Config, type Mode } from "./index.ts";
 import { checkKey } from "./key.ts";
 import { resolvePath, secretStore } from "./secrets.ts";
@@ -20,6 +21,7 @@ Usage
   stripe-preflight apply            also create or fix webhook endpoints, payment methods, products and prices
   stripe-preflight init             write a config from what the account has now
   stripe-preflight compare <a> <b>  show where two environments in the config differ, such as sandbox and live
+  stripe-preflight keys             show which Stripe key to create for each environment, and where
 
 Options
   --config <file>     config file (default: stripe-preflight.config.ts, .mts, .mjs, .js or .json);
@@ -62,10 +64,10 @@ function pickEnv(config: Config, name: string): Environment {
 type Flags = { "key-file"?: string; "key-var"?: string; expect?: string; sandbox?: boolean };
 
 /** Where a run gets its key: the flags, the environment, the shell, and a way to ask for one. */
-type KeySource = { flags: Flags; env?: Environment; dir: string; cwd: string; vars: NodeJS.ProcessEnv; ask?: Ask; err: (text: string) => void; hasEnvs?: boolean };
+type KeySource = { flags: Flags; env?: Environment; config?: Config; dir: string; cwd: string; vars: NodeJS.ProcessEnv; ask?: Ask; err: (text: string) => void; hasEnvs?: boolean };
 
 /** The key and mode for a run: flags first, then the environment, then STRIPE_SECRET_KEY. */
-async function keyFor({ flags, env, dir, cwd, vars, ask, err, hasEnvs = false }: KeySource) {
+async function keyFor({ flags, env, config, dir, cwd, vars, ask, err, hasEnvs = false }: KeySource) {
   const name = flags["key-var"] ?? env?.keyVar ?? "STRIPE_SECRET_KEY";
   const shown = flags["key-file"] ?? env?.keyFile;
   const file = flags["key-file"] ? resolvePath(flags["key-file"], cwd) : env?.keyFile ? resolvePath(env.keyFile, dir) : undefined;
@@ -73,11 +75,15 @@ async function keyFor({ flags, env, dir, cwd, vars, ask, err, hasEnvs = false }:
   const sandbox = Boolean(flags.sandbox || env?.sandbox);
   let key: string | undefined;
   if (file && !existsSync(file)) {
-    if (!ask) throw new Error(`Key file not found: ${shown}. Run this in a terminal to paste the key, or create the file with the line ${name}=...`);
-    // At a terminal, ask for the key and save it, so nobody has to make the file by hand.
+    if (!ask) {
+      throw new Error(`Key file not found: ${shown}. Run this in a terminal to paste the key, or create the file with the line ${name}=... stripe-preflight keys shows which key to create.`);
+    }
+    // At a terminal, say which key to make, then ask for it and save it, so nobody has to make the file by hand.
+    const guide = keyGuide(config ?? {}, env, expect, sandbox).map((line) => `  ${line}`);
+    err(`${shown} doesn't exist. Make the key first:\n${guide.join("\n")}`);
     const kind = sandbox ? "sandbox" : expect ?? "secret";
     const prefix = expect === "live" ? "sk_live_" : expect === "test" || sandbox ? "sk_test_" : "sk_";
-    key = (await ask(`${shown} doesn't exist.\nPaste the ${kind} key (${prefix}... or rk_...), it won't show: `)).trim();
+    key = (await ask(`Paste the ${kind} key (${prefix}... or rk_...), it won't show: `)).trim();
     checkKey(key, { expect, sandbox });
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     // wx: never overwrite a file that appeared meanwhile. 0600: readable only by you.
@@ -187,13 +193,14 @@ async function run(args: string[], io: Io): Promise<number> {
   const command = positionals[0] ?? "check";
   if (command === "init") return init(values, positionals, cwd, vars, io);
   if (command === "compare") return compareEnvs(values, positionals, cwd, vars, io);
+  if (command === "keys") return keys(values, positionals, cwd, io);
   if (positionals.length > 1 || (command !== "check" && command !== "apply")) {
-    throw new Error(`Unknown command "${positionals.join(" ")}". Use check, apply, init or compare.`);
+    throw new Error(`Unknown command "${positionals.join(" ")}". Use check, apply, init, compare or keys.`);
   }
 
   const { config, dir } = await loadConfig(values.config, cwd);
   const env = values.env === undefined ? undefined : pickEnv(config, values.env);
-  const { key, expect, sandbox } = await keyFor({ flags: values, env, dir, cwd, vars, ask: askOf(io), err: errOf(io), hasEnvs: Boolean(config.environments) && !env });
+  const { key, expect, sandbox } = await keyFor({ flags: values, env, config, dir, cwd, vars, ask: askOf(io), err: errOf(io), hasEnvs: Boolean(config.environments) && !env });
   let storeSecret;
   if (command === "apply" && env?.webhookSecret) {
     const names = (config.webhooks ?? []).map((hook) => hook.secretName ?? "STRIPE_WEBHOOK_SECRET");
@@ -287,7 +294,7 @@ async function compareEnvs(values: Values, positionals: string[], cwd: string, v
   // Keys one at a time, so two questions never share the terminal; then both accounts at once.
   const keys = [];
   for (const name of names) {
-    keys.push({ name, ...(await keyFor({ flags: { "key-var": values["key-var"] }, env: pickEnv(config, name), dir, cwd, vars, ask: askOf(io), err: errOf(io) })) });
+    keys.push({ name, ...(await keyFor({ flags: { "key-var": values["key-var"] }, env: pickEnv(config, name), config, dir, cwd, vars, ask: askOf(io), err: errOf(io) })) });
   }
   const sides = await Promise.all(
     keys.map(async ({ name, key, expect, sandbox }) => {
@@ -304,4 +311,24 @@ async function compareEnvs(values: Values, positionals: string[], cwd: string, v
       : formatCompare(version, [side(a), side(b)], diffs),
   );
   return diffs.some((d) => d.status === "diff") ? 1 : 0;
+}
+
+/** Says which key to create for each environment, or for check and the app when the config names none. Needs no key. */
+async function keys(values: Values, positionals: string[], cwd: string, io: Io): Promise<number> {
+  if (positionals.length > 1) throw new Error("keys takes no other arguments. Pick one environment with --env.");
+  const { config, dir } = await loadConfig(values.config, cwd);
+  const envs = values.env === undefined ? (config.environments ?? {}) : { [values.env]: pickEnv(config, values.env) };
+  const indent = (lines: string[]) => lines.map((line) => `  ${line}`);
+  const blocks = Object.entries(envs).map(([name, env]) => {
+    const kind = env.sandbox ? "sandbox " : env.mode ? `${env.mode} ` : "";
+    const what = env.site ? `the app's ${kind}key` : `a ${kind}key for check and apply`;
+    const where = !env.keyFile ? "read from the shell" : `${env.keyFile} (${existsSync(resolvePath(env.keyFile, dir)) ? "saved" : "not created yet"})`;
+    return [`${name}: ${what}, ${where}`, ...indent(keyGuide(config, env, env.mode, env.sandbox))].join("\n");
+  });
+  if (!blocks.length) {
+    blocks.push(["For check and apply:", ...indent(keyGuide(config, undefined))].join("\n"));
+    if (config.permissions) blocks.push(["For the app:", ...indent(keyGuide(config, { site: true }))].join("\n"));
+  }
+  (io.out ?? console.log)(blocks.join("\n\n"));
+  return 0;
 }
