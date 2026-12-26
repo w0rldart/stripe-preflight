@@ -2,6 +2,7 @@
 // with a staging server on the sandbox and the real app on live.
 export default {
   environments: {
+    // Setup keys, for check and apply. Delete the live one when setup is done.
     sandbox: {
       sandbox: true,
       keyFile: "~/.config/stripe/app-test.env",
@@ -9,7 +10,7 @@ export default {
       webhookSecret: { command: "gh secret set STRIPE_WEBHOOK_SECRET --env staging" },
     },
     live: { mode: "live", keyFile: "~/.config/stripe/app-live.env", webhookSecret: { file: ".env.production.local" } },
-    // The restricted key the app uses: stripe-preflight --env app --only permissions
+    // The site key, the one the app's server uses: stripe-preflight --env app --only permissions
     app: { mode: "live", keyFile: "~/.config/stripe/app-restricted.env", site: true },
   },
   account: { country: "CH", businessName: "Example App", supportEmail: "support@app.example", url: "https://app.example" },

@@ -2,6 +2,7 @@
 // Prices live in the shop's own code, so there is no catalog here.
 export default {
   environments: {
+    // Setup keys, for check and apply. Delete the live one when setup is done.
     sandbox: { sandbox: true, keyFile: "~/.config/stripe/shop-test.env" },
     live: {
       mode: "live",
@@ -9,7 +10,7 @@ export default {
       // apply sends a new webhook's signing secret straight to the Worker.
       webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" },
     },
-    // The restricted key the Worker uses: stripe-preflight --env site --only permissions
+    // The site key, the one the Worker uses: stripe-preflight --env site --only permissions
     site: { mode: "live", keyFile: "~/.config/stripe/shop-site.env", site: true },
   },
   account: { country: "ES", businessName: "Example Shop", supportEmail: "hello@shop.example" },
