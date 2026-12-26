@@ -16,7 +16,7 @@ FAIL   webhook          https://shop.example.com/api/stripe: no endpoint
 FAIL   payment methods  off: bizum
                         Run apply, or see Settings, Payment methods: https://dashboard.stripe.com/test/settings/payment_methods
 SKIP   permissions      a secret key has every permission
-                        Run check with the app's restricted key to test what it can do.
+                        Run check with the site key to test what it can do.
 PASS   deliveries       no failed deliveries in the last 3 days
 CHECK  dashboard        Customer emails: turn on Refunds (Stripe's API doesn't provide this)
                         https://dashboard.stripe.com/settings/emails
@@ -45,9 +45,9 @@ npx stripe-preflight --env live
 | webhook | Each endpoint exists, is enabled, receives exactly your events and uses your API version. | Creates the endpoint, or fixes its events, description and metadata |
 | payment methods | Each listed method is on, and Stripe has activated it. | Turns them on |
 | catalog | Each product exists with its name, description and metadata, and has an active price for each amount. | Creates or updates products and prices |
-| permissions | Your app's restricted key has every permission it needs. | Reports only |
+| permissions | The site key, the one your server uses, has every permission it needs. | Reports only |
 | deliveries | Events Stripe failed to deliver in the last few days. | Reports only |
-| dashboard | Steps done in the Dashboard, each with a link. Branding passes when the account has a logo or icon and a colour, and names each image file so an old one shows. The restricted key passes when the run uses the app's key. Stripe's API doesn't provide the rest, so they show as CHECK, and you can record that you checked them. | You check them |
+| dashboard | Steps done in the Dashboard, each with a link. Branding passes when the account has a logo or icon and a colour, and names each image file so an old one shows. The site-key step passes when the run uses the site key. Stripe's API doesn't provide the rest, so they show as CHECK, and you can record that you checked them. | You check them |
 
 ## Use
 
@@ -137,14 +137,19 @@ For types in your editor, install the package and wrap the object in `defineConf
 
 ## Environments
 
-Most apps run against two or three keys: the sandbox, live, and the app's own restricted key. Name them once in the config, and pick one with `--env`:
+Each mode uses two keys, and Stripe calls both secret keys:
+
+- The **setup key** lets stripe-preflight check and set up the account. It can create webhooks and change settings, so it stays on your machine, and you delete a live one when setup is done.
+- The **site key** is the one your server uses. It has only the permissions your site calls, so a leak can do little.
+
+Name them once in the config, and pick one with `--env`:
 
 ```ts
 export default {
   environments: {
     sandbox: { sandbox: true, keyFile: "~/.config/stripe/shop-test.env" },
     live: { mode: "live", keyFile: "~/.config/stripe/shop-live.env", webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" } },
-    app: { mode: "live", keyFile: "~/.config/stripe/shop-app.env", site: true },
+    site: { mode: "live", keyFile: "~/.config/stripe/shop-site.env", site: true },
   },
   // the rest of the config
 };
@@ -153,8 +158,10 @@ export default {
 ```sh
 npx stripe-preflight --env sandbox
 npx stripe-preflight apply --env live --confirm-live
-npx stripe-preflight --env app --only permissions
+npx stripe-preflight --env site --only permissions
 ```
+
+The first run with a setup environment asks for each missing key in order: the setup key, then, after the report, the site key of the same mode. It checks the site key's permissions and says what your server needs.
 
 Each environment can set:
 
@@ -162,7 +169,7 @@ Each environment can set:
 - `sandbox`: `true` for a Stripe sandbox, as with `--sandbox`.
 - `keyFile`: the file that holds the key. `~` is your home folder. A relative path starts at the config file.
 - `keyVar`: the variable in that file. Default `STRIPE_SECRET_KEY`.
-- `site`: `true` for the app's own restricted key. When its key file is missing, and in `keys`, the tool lists the permissions from `permissions` to give it. Stripe's newer keys are all restricted, so only an environment with `site: true` can pass the permissions check and the restricted-key step; on the others they are skipped.
+- `site`: `true` for the site key. When its key file is missing, and in `keys`, the tool lists the permissions from `permissions` to give it. Stripe's newer keys are all restricted, so only an environment with `site: true` can pass the permissions check and the site-key step; with the setup key they are skipped.
 - `webhookSecret`: where `apply` stores the signing secret of a webhook it creates, instead of printing it. `{ file: ".dev.vars" }` sets the line `STRIPE_WEBHOOK_SECRET=...` in that file and keeps every other line. `{ command: "..." }` runs the command with the secret on its input, the way `wrangler secret put` and `gh secret set` read it. The secret and its name are also in `STRIPE_PREFLIGHT_SECRET` and `STRIPE_PREFLIGHT_SECRET_NAME`, for tools that take the value as an argument.
 
 A flag on the command line wins over the environment. `apply` with a live key still needs `--confirm-live`.
@@ -173,10 +180,10 @@ If storing fails, the report says why and prints the secret, so it is never lost
 
 `npx stripe-preflight keys` lists each environment, whether its key file exists, and which key to create in the Dashboard under Developers, API keys:
 
-- For `check` and `apply`, a key with **Full access, except sensitive operations**. It reaches everything the checks and `apply` touch and cannot move money out. Delete a live one once setup is done; the next run asks for a new one.
-- For an environment with `site: true`, a key with **Custom permissions**: exactly the ones under `permissions`, everything else at None. `--only permissions` then confirms it.
+- The setup key: **Full access, except sensitive operations**, named "stripe-preflight setup". It reaches everything the checks and `apply` touch and cannot move money out. Delete a live one once setup is done; the next run asks for a new one.
+- The site key, for an environment with `site: true`: **Custom permissions**, exactly the ones under `permissions` and everything else at None, named after your site. `--only permissions` then confirms it.
 
-Stripe calls both "secret keys" in the Dashboard, and older accounts show **Create restricted key** instead.
+Both are made with **Create secret key**; older accounts show **Create restricted key** for the site key.
 
 ## Start from an existing account
 
@@ -205,7 +212,7 @@ SAME  catalog          pro, EUR 1900/month
 2 differences.
 ```
 
-`compare` reads both accounts the way `init` does and lists where they differ: webhook events and API versions, payment methods, products and prices, and, when both sides use a restricted key, permissions. With an environment for each restricted key, such as `sandbox-app` and `app`, it confirms the live key got the same permissions as the sandbox one. Public details count only when neither side is a sandbox. One endpoint on each side at different URLs, such as a tunnel and the live site, is compared as a pair. It changes nothing in Stripe.
+`compare` reads both accounts the way `init` does and lists where they differ: webhook events and API versions, payment methods, products and prices, and, when both sides use a restricted key, permissions. With an environment for each restricted key, such as `sandbox-app` and `app`, it confirms the live key got the same permissions as the sandbox one. Public details count only when neither side is a sandbox. One endpoint on each side at different URLs, such as a tunnel and the live site, is compared as a pair. It changes nothing in Stripe. An area either key cannot read shows as SKIP, since a site key usually sees only its own permissions.
 
 ## In CI
 
@@ -219,7 +226,7 @@ The repository is also a GitHub Action. It runs `check` only, since `apply` woul
     args: --expect live --only webhooks,paymentMethods,catalog,deliveries
 ```
 
-Give it a restricted key that can only read, and leave out the permissions check, which tests your app's own key. Key files don't exist on a CI runner, so pass `--expect` or `--sandbox` rather than `--env`. Pin a version tag. [examples/github-workflow.yml](examples/github-workflow.yml) is a complete workflow that also runs every Monday.
+Give it a restricted key that can only read, and leave out the permissions check, which tests the site key. Key files don't exist on a CI runner, so pass `--expect` or `--sandbox` rather than `--env`. Pin a version tag. [examples/github-workflow.yml](examples/github-workflow.yml) is a complete workflow that also runs every Monday.
 
 ## Prices
 
@@ -227,9 +234,9 @@ A Stripe price cannot change its amount. When the config has a new amount, `chec
 
 ## Two keys
 
-Run `apply` with a secret key from the Dashboard. It can read and change everything this tool touches. Keep it on your machine; your app does not need it.
+Run `apply` with the setup key. It can read and change everything this tool touches, so keep it on your machine; your server never needs it.
 
-Then run `check` with the restricted key your app uses. That run tests the key's permissions and skips the areas the key cannot read. When the account check is skipped, run it with the secret key.
+Then run `check` with the site key. That run tests its permissions and skips the areas it cannot read, such as the account, which the setup key covers.
 
 ## Safety
 
