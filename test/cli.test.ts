@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { main, type Io } from "../src/cli.ts";
 
 const URL_ = "https://shop.example.com/api/stripe";
@@ -110,4 +110,179 @@ test("the installed command runs", () => {
   const res = spawnSync(process.execPath, [bin, "--version"], { encoding: "utf8" });
   assert.equal(res.status, 0);
   assert.equal(res.stdout.trim(), "0.1.0");
+});
+
+test("--env takes the key file and mode from the config, relative to the config's folder", async () => {
+  const { cwd, run } = shop({
+    environments: { live: { mode: "live", envFile: "keys/live.env" }, local: { sandbox: true, envFile: "keys/test.env", keyVar: "SK" } },
+    webhooks: [{ url: URL_, events: EVENTS }],
+    deliveries: false,
+  });
+  mkdirSync(join(cwd, "keys"));
+  writeFileSync(join(cwd, "keys/live.env"), "STRIPE_SECRET_KEY=sk_test_wrong\n");
+  writeFileSync(join(cwd, "keys/test.env"), "SK=sk_test_x\n");
+  assert.match((await run(["--env", "live"])).err, /Expected a live key, but this is a sk_test key/);
+  assert.match((await run(["--env", "staging"])).err, /No environment "staging"\. Known: live, local/);
+  const local = await run(["--env", "local"]);
+  assert.equal(local.code, 1);
+  assert.match(local.out, /^stripe-preflight 0\.1\.0: sandbox, secret key$/m);
+  // A flag still wins over the environment.
+  assert.match((await run(["--env", "local", "--env-file", "missing.env"])).err, /Key file not found: missing\.env/);
+});
+
+test("apply stores a new signing secret in the environment's file and does not print it", async () => {
+  const { cwd, run } = shop({
+    environments: { local: { envFile: ".dev.vars", webhookSecret: { file: ".dev.vars" } } },
+    webhooks: [{ url: URL_, events: EVENTS }],
+    deliveries: false,
+  });
+  writeFileSync(join(cwd, ".dev.vars"), "STRIPE_SECRET_KEY=sk_test_x\nSTRIPE_WEBHOOK_SECRET=whsec_old\nOTHER=1");
+  const res = await run(["apply", "--env", "local"]);
+  assert.equal(res.code, 0);
+  assert.match(res.out, /created we_new, signing secret stored in \.dev\.vars as STRIPE_WEBHOOK_SECRET/);
+  assert.doesNotMatch(res.out, /whsec_new/);
+  assert.equal(readFileSync(join(cwd, ".dev.vars"), "utf8"), "STRIPE_SECRET_KEY=sk_test_x\nSTRIPE_WEBHOOK_SECRET=whsec_new\nOTHER=1");
+});
+
+test("apply pipes a new signing secret to the environment's command, and prints it if the command fails", async () => {
+  const save = `node -e "process.stdin.pipe(require('fs').createWriteStream(process.env.STRIPE_PREFLIGHT_SECRET_NAME + '.txt'))"`;
+  const config = (command: string) => ({
+    environments: { live: { envFile: "k.env", webhookSecret: { command } } },
+    webhooks: [{ url: URL_, events: EVENTS, secretName: "HOOK" }],
+    deliveries: false,
+  });
+  const ok = shop(config(save));
+  writeFileSync(join(ok.cwd, "k.env"), "STRIPE_SECRET_KEY=sk_test_x\n");
+  const stored = await ok.run(["apply", "--env", "live"]);
+  assert.match(stored.out, /signing secret stored with node -e/);
+  assert.equal(readFileSync(join(ok.cwd, "HOOK.txt"), "utf8"), "whsec_new");
+
+  const bad = shop(config(`node -e "console.error('echo ' + process.env.STRIPE_PREFLIGHT_SECRET); process.exit(3)"`));
+  writeFileSync(join(bad.cwd, "k.env"), "STRIPE_SECRET_KEY=sk_test_x\n");
+  const failed = await bad.run(["apply", "--env", "live"]);
+  assert.equal(failed.code, 0);
+  assert.match(failed.out, /WARN {2}webhook +.*but the signing secret was not stored\n +node -e .* exited with 3: echo \[secret\]/);
+  assert.match(failed.out, /Shown once\. Store it now:\n {2}Signing secret for .*: whsec_new/);
+});
+
+/** Two accounts behind one fake api.stripe.com, told apart by the key: a sandbox and a live account. */
+const twoAccounts = (async (input: string | URL | Request, init?: RequestInit) => {
+  const live = new Headers(init?.headers).get("authorization")!.includes("_live_");
+  const url = new URL(String(input));
+  const method = init?.method ?? "GET";
+  const page = (data: unknown[]) => ({ data, has_more: false });
+  const pm = (value: string) => ({ available: true, display_preference: { preference: value, value } });
+  const answers: Record<string, unknown> = {
+    "GET /v1/account": live
+      ? { id: "acct_1", country: "ES", business_profile: { name: "Example Shop", support_email: "hola@shop.example" } }
+      : { id: "acct_2", country: "ES", business_profile: { name: "Example Shop sandbox" } },
+    "GET /v1/webhook_endpoints": page(
+      live ? [{ id: "we_1", url: URL_, status: "enabled", enabled_events: EVENTS, api_version: "2026-10-28.endive" }] : [],
+    ),
+    "GET /v1/payment_method_configurations": page([
+      { id: "pmc_1", is_default: true, name: "Default", card: pm("on"), apple_pay: pm("on"), bizum: pm(live ? "on" : "off") },
+    ]),
+    "GET /v1/products": page([
+      { id: "prod_1", name: "Pro", description: null, metadata: { preflight_key: "pro" } },
+      { id: "prod_2", name: "Old thing", metadata: {} },
+    ]),
+    "GET /v1/prices": page([
+      { id: "price_1", currency: "eur", unit_amount: live ? 1900 : 1500, recurring: { interval: "month" }, lookup_key: null },
+      { id: "price_tiered", currency: "eur", unit_amount: null, recurring: { interval: "month" }, lookup_key: null },
+    ]),
+  };
+  const restricted = new Headers(init?.headers).get("authorization")!.includes("rk_");
+  if (restricted && url.pathname === "/v1/account") {
+    return new Response(JSON.stringify({ error: { message: "Having the 'rak_accounts_read' permission would allow this request to continue." } }), { status: 403 });
+  }
+  if (restricted && method === "POST") return new Response(JSON.stringify({ error: { message: "Received unknown parameter: preflight_probe" } }), { status: url.pathname === "/v1/refunds" ? 400 : 403 });
+  const body = answers[`${method} ${url.pathname}`];
+  return new Response(JSON.stringify(body ?? page([])), { status: 200 });
+}) as typeof fetch;
+
+test("init writes a config from the account, with the key file as its first environment", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "spf-"));
+  writeFileSync(join(cwd, "live.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
+  const out: string[] = [];
+  const io = { cwd, env: {}, fetch: twoAccounts, out: (t: string) => out.push(t), err: (t: string) => out.push(t) };
+  assert.equal(await main(["init", "--env-file", "live.env"], io), 0);
+  assert.match(out.join("\n"), /Wrote stripe-preflight\.config\.ts from Example Shop \(live mode\): 1 webhook, 3 payment methods, 1 product\./);
+  assert.match(out.join("\n"), /catalog: left out 1 active product without preflight_key in metadata: Old thing \(prod_2\)/);
+  assert.match(out.join("\n"), /catalog: left out 1 price without a fixed amount: price_tiered/);
+
+  const text = readFileSync(join(cwd, "stripe-preflight.config.ts"), "utf8");
+  assert.match(text, /^\/\/ Read from Example Shop \(live mode\) by stripe-preflight init on \d{4}-\d{2}-\d{2}\./);
+  const config = (await import(pathToFileURL(join(cwd, "stripe-preflight.config.ts")).href)).default;
+  assert.deepEqual(config.environments, { live: { mode: "live", envFile: "live.env" } });
+  assert.deepEqual(config.account, { country: "ES", businessName: "Example Shop", supportEmail: "hola@shop.example" });
+  assert.deepEqual(config.webhooks, [{ url: URL_, events: EVENTS, apiVersion: "2026-10-28.endive" }]);
+  assert.deepEqual(config.paymentMethods, ["card", "apple_pay", "bizum"]);
+  assert.deepEqual(config.catalog.products, [
+    { key: "pro", name: "Pro", prices: [{ name: "PRICE_PRO_EUR_MONTH", currency: "eur", unitAmount: 1900, interval: "month" }] },
+  ]);
+
+  // The written config passes its own check, and a second init refuses to overwrite it.
+  out.length = 0;
+  assert.equal(await main(["--env", "live", "--only", "webhooks,paymentMethods"], io), 0);
+  assert.equal(await main(["init", "--env-file", "live.env"], io), 2);
+  assert.match(out.join("\n"), /stripe-preflight\.config\.ts exists/);
+});
+
+test("init keeps a key file inside the project relative, and writes one elsewhere in the home folder with ~", async () => {
+  const home = mkdtempSync(join(homedir(), ".spf-test-"));
+  try {
+    const project = join(home, "project");
+    mkdirSync(project);
+    writeFileSync(join(home, "live.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
+    const io = { cwd: project, env: {}, fetch: twoAccounts, out: () => {} };
+    assert.equal(await main(["init", "--env-file", "../live.env", "--config", "a.json"], io), 0);
+    const outside = JSON.parse(readFileSync(join(project, "a.json"), "utf8")).environments.live.envFile;
+    assert.equal(outside, `~/${relative(homedir(), join(home, "live.env"))}`);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("init with a restricted key records the permissions it has", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "spf-"));
+  const out: string[] = [];
+  const io = { cwd, env: { STRIPE_SECRET_KEY: "rk_test_x" }, fetch: twoAccounts, out: (t: string) => out.push(t) };
+  assert.equal(await main(["init", "--sandbox", "--config", "spf.json"], io), 0);
+  const config = JSON.parse(readFileSync(join(cwd, "spf.json"), "utf8"));
+  assert.equal(config.environments, undefined);
+  assert.equal(config.account, undefined);
+  assert.equal(config.permissions.refunds, "write");
+  assert.equal(config.permissions.products, "read");
+  assert.match(out.join("\n"), /account: this key cannot read it/);
+});
+
+test("compare shows where two environments differ, and exits 1 when they do", async () => {
+  const { cwd, run } = shop({ environments: { sandbox: { sandbox: true, envFile: "t.env" }, live: { mode: "live", envFile: "l.env" } } });
+  writeFileSync(join(cwd, "t.env"), "STRIPE_SECRET_KEY=sk_test_x\n");
+  writeFileSync(join(cwd, "l.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
+  const res = await run(["compare", "sandbox", "live"], { fetch: twoAccounts });
+  assert.equal(res.code, 1);
+  assert.equal(
+    res.out,
+    [
+      "stripe-preflight 0.1.0: sandbox (sandbox, sk_test) against live (live mode, sk_live)",
+      "",
+      "SAME  account          country ES",
+      `DIFF  webhook          only in live: ${URL_}`,
+      "DIFF  payment methods  on only in live: bizum",
+      "DIFF  catalog          pro",
+      "                       prices only in sandbox: EUR 1500/month",
+      "                       prices only in live: EUR 1900/month",
+      "",
+      "Notes:",
+      "  sandbox: catalog: left out 1 price without a fixed amount: price_tiered",
+      "  sandbox: catalog: left out 1 active product without preflight_key in metadata: Old thing (prod_2)",
+      "  live: catalog: left out 1 price without a fixed amount: price_tiered",
+      "  live: catalog: left out 1 active product without preflight_key in metadata: Old thing (prod_2)",
+      "",
+      "3 differences.",
+    ].join("\n"),
+  );
+  assert.match((await run(["compare", "sandbox"], { fetch: twoAccounts })).err, /compare takes two environment names/);
+  assert.equal((await run(["compare", "live", "live"], { fetch: twoAccounts })).code, 0);
 });

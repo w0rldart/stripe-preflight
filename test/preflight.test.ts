@@ -62,6 +62,17 @@ test("refuses unsafe runs before calling Stripe", async () => {
   assert.equal(stripe.calls.length, 0);
 });
 
+test("config: environments and secret names are checked before calling Stripe", async () => {
+  const stripe = fakeStripe();
+  const bad = (environments: unknown) => run({ environments } as Config, stripe);
+  await assert.rejects(bad({ live: { mode: "prod" } }), /environments\.live\.mode takes "test" or "live"/);
+  await assert.rejects(bad({ live: { sandbox: true, mode: "live" } }), /environments\.live: a sandbox has test keys only/);
+  await assert.rejects(bad({ live: { envFile: "x", webhookSecret: { file: "a", command: "b" } } }), /webhookSecret takes \{ file \} or \{ command \}/);
+  await assert.rejects(bad({ live: { keyFile: "x" } }), /environments\.live: unknown field "keyFile"/);
+  await assert.rejects(run({ webhooks: [{ url: URL_, events: EVENTS, secretName: "my-secret" }] }, stripe), /secretName takes a variable name/);
+  assert.equal(stripe.calls.length, 0);
+});
+
 test("a rejected key stops the run", async () => {
   const stripe = fakeStripe(on("GET", "/v1/account", 401, { error: { message: "Invalid API Key provided" } }));
   await assert.rejects(run({}, stripe), /Stripe rejected the key/);
@@ -147,7 +158,34 @@ test("webhook: a missing endpoint fails on check and is created on apply", async
   assert.equal(post.body.get("enabled_events[1]"), EVENTS[1]);
   assert.equal(post.body.get("api_version"), "2026-10-28.endive");
   assert.equal(post.body.get("metadata[stripe_preflight]"), "1");
-  assert.deepEqual(report.secrets, [{ label: `Signing secret for ${URL_}`, value: "whsec_new" }]);
+  assert.deepEqual(report.secrets, [{ label: `Signing secret for ${URL_}`, name: "STRIPE_WEBHOOK_SECRET", value: "whsec_new" }]);
+});
+
+test("webhook: a new signing secret is stored when the run can store it, and printed when storing fails", async () => {
+  const stripe = () =>
+    fakeStripe(on("GET", "/v1/webhook_endpoints", 200, list([])), on("POST", "/v1/webhook_endpoints", 200, { id: "we_new", secret: "whsec_new" }));
+  const config: Config = { webhooks: [{ url: URL_, events: EVENTS, secretName: "HOOK_SECRET" }] };
+  const kept: unknown[] = [];
+  const stored = await run(config, stripe(), "sk_test_x", {
+    apply: true,
+    storeSecret: async (secret: unknown) => (kept.push(secret), "in .dev.vars as HOOK_SECRET"),
+  });
+  assert.deepEqual(kept, [{ label: `Signing secret for ${URL_}`, name: "HOOK_SECRET", value: "whsec_new" }]);
+  assert.deepEqual(stored.secrets, []);
+  assert.equal(results(stored, "webhook")[0]?.message, `${URL_}: created we_new, signing secret stored in .dev.vars as HOOK_SECRET`);
+
+  const failed = await run(config, stripe(), "sk_test_x", {
+    apply: true,
+    only: ["webhooks"],
+    storeSecret: async () => {
+      throw new Error("wrangler exited with 1");
+    },
+  });
+  const [r] = results(failed, "webhook");
+  assert.equal(r?.status, "warn");
+  assert.deepEqual(r?.details, ["wrangler exited with 1"]);
+  assert.deepEqual(failed.secrets.map((x) => x.value), ["whsec_new"]);
+  assert.equal(failed.ok, true);
 });
 
 test("webhook: missing and extra events, fixed by apply", async () => {
@@ -292,6 +330,30 @@ test("dashboard: lists the manual steps with links for the key's mode", async ()
       ["todo", "https://x.example"],
     ],
   );
+});
+
+test("dashboard: branding and the restricted key pass when the account and the key show them", async () => {
+  const branded = { id: "acct_1", settings: { branding: { icon: "file_1", logo: null, primary_color: "#c25e3c" } } };
+  const plain = { id: "acct_1", settings: { branding: { icon: null, logo: null, primary_color: null } } };
+  const dashboard = ["publicDetails", "branding", "restrictedKey"] as const;
+  const named: Config = { account: { businessName: "Shop", supportEmail: "hola@shop.example" }, dashboard: [...dashboard] };
+  const only = { only: ["dashboard"] };
+  const view = (report: Report) => results(report, "dashboard").map((r) => [r.status, r.message]);
+
+  assert.deepEqual(view(await run(named, fakeStripe(on("GET", "/v1/account", 200, branded)), "rk_test_x", only)), [
+    ["todo", "Public details: terms of service URL (the API cannot read it)"],
+    ["pass", "Branding: icon and colour #c25e3c set"],
+    ["pass", "A restricted key for the app: this run uses one"],
+  ]);
+  assert.deepEqual(view(await run({ dashboard: [...dashboard] }, fakeStripe(on("GET", "/v1/account", 200, plain)), "sk_test_x", only)), [
+    ["todo", "Public details: business name, support email, terms of service URL (the API cannot read it)"],
+    ["todo", "Branding: missing icon or logo and brand colour, for Checkout and emails"],
+    ["todo", "A restricted key for the app, with only the permissions it needs"],
+  ]);
+  const sandbox = await run({ dashboard: ["publicDetails"] }, fakeStripe(), "sk_test_x", { ...only, sandbox: true });
+  assert.deepEqual(view(sandbox), [["todo", "Public details: terms of service URL (the API cannot read it)"]]);
+  const unreadable = await run({ dashboard: ["branding"] }, fakeStripe(on("GET", "/v1/account", 403, denied("rak_accounts_read"))), "rk_test_x", only);
+  assert.deepEqual(view(unreadable), [["todo", "Branding: icon, logo and colours for Checkout and emails"]]);
 });
 
 test("pages through long lists", async () => {
