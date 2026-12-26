@@ -10,6 +10,8 @@ export type Result = {
   message: string;
   details?: string[];
   fix?: string;
+  /** Set on a Dashboard step the API cannot show, so you can record that you checked it. */
+  confirm?: { step: string; label: string };
 };
 
 /** A value Stripe shows once. name is the variable the app reads it from. */
@@ -37,6 +39,8 @@ export type Context = {
   storeSecret?: (secret: Secret) => Promise<string>;
   /** The key is the app's own (true) or a setup key (false). Unknown when undefined. */
   site?: boolean;
+  /** Dashboard steps you confirmed by hand, by step, as YYYY-MM-DD. */
+  confirmed: Record<string, string>;
   ids: Ids;
 };
 
@@ -300,30 +304,45 @@ export const deliveries: Check = async (config, ctx) => {
 
 /**
  * Steps done in the Dashboard. Stripe's API shows only two of them: branding, on the account object,
- * and a restricted key, when this run uses one. The rest stay on the list for you to confirm.
+ * and a restricted key, when this run uses one. Stripe doesn't provide the rest, so the report says so,
+ * and you can record that you checked them.
  */
 export const dashboard: Check = async (config, ctx) => {
   const items = config.dashboard ?? [];
   const branding = items.includes("branding") ? await readBranding(ctx) : undefined;
-  return items.map((item): Result => {
-    if (typeof item !== "string") return { area: "dashboard", status: "todo", message: item.label, details: [item.url] };
+  const results: Result[] = [];
+  for (const item of items) {
+    if (typeof item !== "string") {
+      results.push(confirmable(item.label, item.label, item.label, item.url, ctx));
+      continue;
+    }
     const step = DASHBOARD[item];
-    const todo = (message: string = UNREADABLE.has(item) ? `${step.label} ${CANNOT_READ}` : step.label): Result => ({
-      area: "dashboard",
-      status: "todo",
-      message,
-      details: [link(step.path, ctx, "perMode" in step && step.perMode)],
-    });
-    if (item === "restrictedKey" && ctx.key.restricted && ctx.site !== false) {
-      return { area: "dashboard", status: "pass", message: "A restricted key for the app: this run uses one" };
-    }
-    if (item === "branding" && branding) {
+    const url = link(step.path, ctx, "perMode" in step && step.perMode);
+    const todo = (message: string): Result => ({ area: "dashboard", status: "todo", message, details: [url] });
+    if (item === "restrictedKey") {
+      if (ctx.site === false) {
+        // A setup key says nothing about the app's key, so this waits for a run with that key, as the permissions check does.
+        results.push({ area: "dashboard", status: "skip", message: "A restricted key for the app: this run uses a setup key", fix: "Run check with the app's key: an environment with site: true." });
+      } else if (ctx.key.restricted) {
+        results.push({ area: "dashboard", status: "pass", message: "A restricted key for the app: this run uses one" });
+      } else {
+        results.push(todo(step.label));
+      }
+    } else if (item === "branding") {
+      if (!branding) {
+        results.push(todo(step.label));
+        continue;
+      }
       const missing = strings([!(branding.icon || branding.logo) && "icon or logo", !branding.primary_color && "brand colour"]);
-      return missing.length
-        ? todo(`Branding: missing ${missing.join(" and ")}, for Checkout and emails`)
-        : { area: "dashboard", status: "pass", message: `Branding: ${branding.logo ? "logo" : "icon"} and colour ${branding.primary_color} set` };
-    }
-    if (item === "publicDetails") {
+      if (missing.length) {
+        results.push(todo(`Branding: missing ${missing.join(" and ")}, for Checkout and emails`));
+        continue;
+      }
+      // Name each image file, so an old logo left from another tool cannot pass unnoticed.
+      const images = strings([branding.icon && "icon", branding.logo && "logo"]);
+      const details = strings(await Promise.all(images.map((name) => describeFile(name, branding[name], ctx))));
+      results.push({ area: "dashboard", status: "pass", message: `Branding: ${images.join(", ")} and colour ${branding.primary_color} set`, ...(details.length ? { details } : {}) });
+    } else if (item === "publicDetails") {
       // The account check covers the business name and support email when the config names them, and
       // a sandbox has its own. The terms of service URL has no API, and Checkout needs it to ask for consent.
       const fields = strings([
@@ -331,15 +350,55 @@ export const dashboard: Check = async (config, ctx) => {
         !ctx.sandbox && !config.account?.supportEmail && "support email",
         "terms of service URL",
       ]);
-      return todo(`Public details: ${fields.join(", ")} ${CANNOT_READ}`);
+      const label = `Public details: ${fields.join(", ")}`;
+      results.push(confirmable(item, label, `${label} set`, url, ctx, NOT_IN_API));
+    } else {
+      results.push(confirmable(item, step.label, "done" in step ? step.done : step.label, url, ctx, NOT_IN_API));
     }
-    return todo();
-  });
+  }
+  return results;
 };
 
-/** Dashboard steps Stripe's API has no way to read, so the report says so next to each. */
-const UNREADABLE = new Set(["receipts", "refunds", "publicDetails", "team"]);
-const CANNOT_READ = "(the API cannot read it)";
+/** How long a record of a step you checked by hand counts before the run asks again. */
+export const CONFIRM_DAYS = 90;
+/** Said next to each Stripe setting the API leaves out, so nobody mistakes it for a gap in this tool. */
+const NOT_IN_API = "Stripe's API doesn't provide this";
+
+/**
+ * A step the API cannot show. Without a record it is listed for you to check. With your record from the last
+ * CONFIRM_DAYS it passes, and says it rests on your word. note is NOT_IN_API for Stripe's own settings.
+ */
+function confirmable(step: string, label: string, done: string, url: string, ctx: Context, note?: string): Result {
+  const day = ctx.confirmed[step];
+  const when = day ? Date.parse(`${day}T00:00:00Z`) : NaN;
+  const confirm = { step, label };
+  if (!Number.isNaN(when) && ctx.now() - when < CONFIRM_DAYS * 86_400_000) {
+    return {
+      area: "dashboard",
+      status: "pass",
+      message: `${done}, confirmed by you on ${shortDate(when)}`,
+      details: [note ? `${note}: this is your record, not a check.` : "Your record, not a check."],
+    };
+  }
+  const details = [url];
+  if (!Number.isNaN(when)) details.push(`You confirmed it on ${shortDate(when)}, more than ${CONFIRM_DAYS} days ago.`);
+  return { area: "dashboard", status: "todo", message: note ? `${label} (${note})` : label, details, confirm };
+}
+
+/** A date as people write it, such as 26 Dec 2026. */
+const shortDate = (time: number) => new Date(time).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+
+/** "logo: shop-logo.png, uploaded 26 Dec 2026", or nothing when this key cannot read the file. */
+async function describeFile(name: string, id: unknown, ctx: Context): Promise<string | undefined> {
+  if (typeof id !== "string") return undefined;
+  try {
+    const file = await ctx.client.get(`/v1/files/${encodeURIComponent(id)}`);
+    return `${name}: ${file.filename || id}, uploaded ${shortDate(file.created * 1000)}`;
+  } catch (err) {
+    if (err instanceof StripeApiError && (err.status === 403 || err.status === 404)) return undefined;
+    throw err;
+  }
+}
 
 /** The account's branding settings, or undefined when this key cannot read the account. */
 async function readBranding(ctx: Context): Promise<Record<string, unknown> | undefined> {

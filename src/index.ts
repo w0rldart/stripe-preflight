@@ -57,6 +57,11 @@ export type Options = {
    * so only the app's key may pass the permissions check and the restricted-key step. Unknown when left out.
    */
   site?: boolean;
+  /**
+   * Dashboard steps you confirmed by hand, by step, as YYYY-MM-DD: a step from the dashboard list, or the label of
+   * your own. A confirmation counts for 90 days. The CLI keeps them in ~/.config/stripe-preflight/confirmed.json.
+   */
+  confirmed?: Record<string, string>;
   fetch?: typeof fetch;
   now?: () => number;
 };
@@ -104,6 +109,7 @@ export async function preflight(config: Config, options: Options): Promise<Repor
     secrets: [],
     storeSecret: options.storeSecret,
     site: options.site,
+    confirmed: options.confirmed ?? {},
     ids: { products: {}, prices: {}, webhooks: {} },
   };
   const results: Result[] = [];

@@ -303,7 +303,7 @@ test("a setup key passes neither the permissions check nor the restricted-key st
   const view = (report: Report) => report.results.filter((r) => r.area === "permissions" || r.area === "dashboard").map((r) => [r.area, r.status, r.message]);
   assert.deepEqual(view(await run(config, stripe(), "rk_live_x", { site: false })), [
     ["permissions", "skip", "this run uses a setup key"],
-    ["dashboard", "todo", "A restricted key for the app, with only the permissions it needs"],
+    ["dashboard", "skip", "A restricted key for the app: this run uses a setup key"],
   ]);
   assert.deepEqual(view(await run(config, stripe(), "rk_live_x", { site: true })), [
     ["permissions", "pass", "refunds write"],
@@ -356,19 +356,50 @@ test("dashboard: branding and the restricted key pass when the account and the k
   const view = (report: Report) => results(report, "dashboard").map((r) => [r.status, r.message]);
 
   assert.deepEqual(view(await run(named, fakeStripe(on("GET", "/v1/account", 200, branded)), "rk_test_x", only)), [
-    ["todo", "Public details: terms of service URL (the API cannot read it)"],
+    ["todo", "Public details: terms of service URL (Stripe's API doesn't provide this)"],
     ["pass", "Branding: icon and colour #c25e3c set"],
     ["pass", "A restricted key for the app: this run uses one"],
   ]);
   assert.deepEqual(view(await run({ dashboard: [...dashboard] }, fakeStripe(on("GET", "/v1/account", 200, plain)), "sk_test_x", only)), [
-    ["todo", "Public details: business name, support email, terms of service URL (the API cannot read it)"],
+    ["todo", "Public details: business name, support email, terms of service URL (Stripe's API doesn't provide this)"],
     ["todo", "Branding: missing icon or logo and brand colour, for Checkout and emails"],
     ["todo", "A restricted key for the app, with only the permissions it needs"],
   ]);
   const sandbox = await run({ dashboard: ["publicDetails"] }, fakeStripe(), "sk_test_x", { ...only, sandbox: true });
-  assert.deepEqual(view(sandbox), [["todo", "Public details: terms of service URL (the API cannot read it)"]]);
+  assert.deepEqual(view(sandbox), [["todo", "Public details: terms of service URL (Stripe's API doesn't provide this)"]]);
   const unreadable = await run({ dashboard: ["branding"] }, fakeStripe(on("GET", "/v1/account", 403, denied("rak_accounts_read"))), "rk_test_x", only);
   assert.deepEqual(view(unreadable), [["todo", "Branding: icon, logo and colours for Checkout and emails"]]);
+});
+
+test("dashboard: says Stripe doesn't provide a setting; your record of it counts for 90 days", async () => {
+  const now = Date.parse("2026-12-26T12:00:00Z");
+  const config: Config = { dashboard: ["refunds", "team", { label: "Ask Mari", url: "https://x.example" }] };
+  const report = await run(config, fakeStripe(), "sk_test_x", { now: () => now, confirmed: { refunds: "2026-12-26", team: "2026-08-01" } });
+  assert.deepEqual(
+    results(report, "dashboard").map((r) => [r.status, r.message, r.details, r.confirm?.step]),
+    [
+      ["pass", "Customer emails: Refunds on, confirmed by you on 26 Dec 2026", ["Stripe's API doesn't provide this: this is your record, not a check."], undefined],
+      [
+        "todo",
+        "Team: everyone with access uses two-step authentication (Stripe's API doesn't provide this)",
+        ["https://dashboard.stripe.com/settings/team", "You confirmed it on 1 Aug 2026, more than 90 days ago."],
+        "team",
+      ],
+      ["todo", "Ask Mari", ["https://x.example"], "Ask Mari"],
+    ],
+  );
+});
+
+test("dashboard: branding names its image files, so an old logo shows", async () => {
+  const branded = { id: "acct_1", settings: { branding: { icon: "file_1", logo: "file_2", primary_color: "#87564a" } } };
+  const stripe = fakeStripe(
+    on("GET", "/v1/account", 200, branded),
+    on("GET", "/v1/files/file_1", 200, { id: "file_1", filename: "shop-icon.png", created: 1798243200 }),
+    on("GET", "/v1/files/file_2", 403, denied("rak_file_read")),
+  );
+  const [r] = results(await run({ dashboard: ["branding"] }, stripe, "rk_test_x", { only: ["dashboard"] }), "dashboard");
+  assert.equal(r?.message, "Branding: icon, logo and colour #87564a set");
+  assert.deepEqual(r?.details, ["icon: shop-icon.png, uploaded 26 Dec 2026"]);
 });
 
 test("pages through long lists", async () => {
@@ -405,17 +436,17 @@ test("formats the report for a terminal", () => {
     [
       "stripe-preflight 0.1.0: live mode, restricted key",
       "",
-      "PASS  deliveries   no failed deliveries in the last 3 days",
-      "FAIL  permissions  missing 1 of 2",
-      "                   refunds write",
-      "                   Edit the key.",
-      "TODO  dashboard    Customer emails: turn on Refunds",
-      "                   https://x.example",
+      "PASS   deliveries   no failed deliveries in the last 3 days",
+      "FAIL   permissions  missing 1 of 2",
+      "                    refunds write",
+      "                    Edit the key.",
+      "CHECK  dashboard    Customer emails: turn on Refunds",
+      "                    https://x.example",
       "",
       "Price IDs:",
       "  STRIPE_PRICE_SOLO=price_1",
       "",
-      "1 failed, 1 to confirm in the Dashboard.",
+      "1 failed, 1 to check in the Dashboard.",
     ].join("\n"),
   );
 });

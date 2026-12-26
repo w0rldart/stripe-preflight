@@ -79,7 +79,7 @@ test("check reports a failure and exits 1", async () => {
   const { run } = shop();
   const res = await run([], { env: { STRIPE_SECRET_KEY: "sk_test_x" } });
   assert.equal(res.code, 1);
-  assert.match(res.out, /^FAIL {2}webhook +https:\/\/shop\.example\.com\/api\/stripe: no endpoint$/m);
+  assert.match(res.out, /^FAIL {3}webhook +https:\/\/shop\.example\.com\/api\/stripe: no endpoint$/m);
   assert.match(res.out, /^1 failed\.$/m);
 });
 
@@ -87,9 +87,35 @@ test("apply creates the webhook and prints its secret once", async () => {
   const { run } = shop();
   const res = await run(["apply"], { env: { STRIPE_SECRET_KEY: "sk_test_x" } });
   assert.equal(res.code, 0);
-  assert.match(res.out, /PASS {2}webhook +https:\/\/shop\.example\.com\/api\/stripe: created we_new/);
+  assert.match(res.out, /PASS {3}webhook +https:\/\/shop\.example\.com\/api\/stripe: created we_new/);
   assert.match(res.out, /Shown once\. Store it now:\n {2}Signing secret for https:\/\/shop\.example\.com\/api\/stripe: whsec_new/);
   assert.match(res.out, /All checks passed\.$/);
+});
+
+test("at a terminal, check offers to record the Dashboard steps Stripe's API doesn't provide", async () => {
+  const { run, cwd } = shop({ dashboard: ["receipts", "refunds"], deliveries: false });
+  const home = mkdtempSync(join(tmpdir(), "spf-home-"));
+  const env = { STRIPE_SECRET_KEY: "sk_test_x", XDG_CONFIG_HOME: home };
+  const asked: string[] = [];
+  const confirm = async (question: string) => {
+    asked.push(question);
+    return question.includes("Successful payments");
+  };
+  const first = await run([], { env, confirm });
+  assert.match(first.out, /^CHECK  dashboard  Customer emails: turn on Successful payments \(Stripe's API doesn't provide this\)$/m);
+  assert.match(first.err, /Stripe's API doesn't provide these, so the tool can't detect them\. Record the ones you've checked\?\nOptional: y saves today's date on this machine as your record for 90 days, Enter skips\./);
+  assert.deepEqual(asked, ["  Customer emails: turn on Successful payments (y/N) ", "  Customer emails: turn on Refunds (y/N) "]);
+  const saved = JSON.parse(readFileSync(join(home, "stripe-preflight", "confirmed.json"), "utf8"));
+  assert.deepEqual(Object.keys(saved[`${join(cwd, "stripe-preflight.config.json")} (test)`]), ["receipts"]);
+
+  asked.length = 0;
+  const second = await run([], { env, confirm });
+  assert.match(second.out, /^PASS   dashboard  Customer emails: Successful payments on, confirmed by you on \d+ \w+ \d{4}\n {18}Stripe's API doesn't provide this: this is your record, not a check\.$/m);
+  assert.deepEqual(asked, ["  Customer emails: turn on Refunds (y/N) "]);
+
+  asked.length = 0;
+  await run(["--json"], { env, confirm });
+  assert.deepEqual(asked, [], "--json never asks");
 });
 
 test("--json prints the whole report", async () => {
@@ -165,7 +191,7 @@ test("apply pipes a new signing secret to the environment's command, and prints 
   writeFileSync(join(bad.cwd, "k.env"), "STRIPE_SECRET_KEY=sk_test_x\n");
   const failed = await bad.run(["apply", "--env", "live"]);
   assert.equal(failed.code, 0);
-  assert.match(failed.out, /WARN {2}webhook +.*but the signing secret was not stored\n +node -e .* exited with 3: echo \[secret\]/);
+  assert.match(failed.out, /WARN {3}webhook +.*but the signing secret was not stored\n +node -e .* exited with 3: echo \[secret\]/);
   assert.match(failed.out, /Shown once\. Store it now:\n {2}Signing secret for .*: whsec_new/);
 });
 

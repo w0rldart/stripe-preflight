@@ -10,18 +10,18 @@ Most Stripe setup happens by hand in the Dashboard, and small mistakes stay hidd
 ```
 stripe-preflight 0.1.0: test mode, secret key
 
-PASS  account          Example Shop, ES, ready for live payments
-FAIL  webhook          https://shop.example.com/api/stripe: no endpoint
-                       Run apply to create it.
-FAIL  payment methods  off: bizum
-                       Run apply, or see Settings, Payment methods: https://dashboard.stripe.com/test/settings/payment_methods
-SKIP  permissions      a secret key has every permission
-                       Run check with the app's restricted key to test what it can do.
-PASS  deliveries       no failed deliveries in the last 3 days
-TODO  dashboard        Customer emails: turn on Refunds (the API cannot read it)
-                       https://dashboard.stripe.com/settings/emails
+PASS   account          Example Shop, ES, ready for live payments
+FAIL   webhook          https://shop.example.com/api/stripe: no endpoint
+                        Run apply to create it.
+FAIL   payment methods  off: bizum
+                        Run apply, or see Settings, Payment methods: https://dashboard.stripe.com/test/settings/payment_methods
+SKIP   permissions      a secret key has every permission
+                        Run check with the app's restricted key to test what it can do.
+PASS   deliveries       no failed deliveries in the last 3 days
+CHECK  dashboard        Customer emails: turn on Refunds (Stripe's API doesn't provide this)
+                        https://dashboard.stripe.com/settings/emails
 
-2 failed, 1 skipped, 1 to confirm in the Dashboard.
+2 failed, 1 skipped, 1 to check in the Dashboard.
 ```
 
 It needs Node 22.18 or later. It has no dependencies, talks only to api.stripe.com, and never prints your key.
@@ -47,7 +47,7 @@ npx stripe-preflight --env live
 | catalog | Each product exists with its name, description and metadata, and has an active price for each amount. | Creates or updates products and prices |
 | permissions | Your app's restricted key has every permission it needs. | Reports only |
 | deliveries | Events Stripe failed to deliver in the last few days. | Reports only |
-| dashboard | Steps done in the Dashboard, each with a link. Branding and the restricted key pass when the account or the key in use shows them done; Stripe's API cannot read the rest. | You confirm them |
+| dashboard | Steps done in the Dashboard, each with a link. Branding passes when the account has a logo or icon and a colour, and names each image file so an old one shows. The restricted key passes when the run uses the app's key. Stripe's API doesn't provide the rest, so they show as CHECK, and you can record that you checked them. | You check them |
 
 ## Use
 
@@ -66,6 +66,8 @@ npx stripe-preflight --key-file .dev.vars
 ```
 
 The file is read directly, so a key exported in your shell cannot take its place. If the file doesn't exist yet and you run this in a terminal, it says which key to create and where, asks for the key without showing it, checks that it is of the right mode, and saves the file so only you can read it. In a script or CI it stops instead.
+
+Stripe's API doesn't provide the customer email settings, the team's two-step authentication or the terms of service URL, so no tool working from an API key can detect them. The report says so next to each and links to the Dashboard page. Recording them is optional: in a terminal, after the report, the run offers to record the ones you've checked. A record holds the date, for that config and mode, and stays on your machine in `~/.config/stripe-preflight/confirmed.json` (or under `$XDG_CONFIG_HOME`). For 90 days the report shows the step as confirmed by you on that date, marked as your record rather than a check. Enter skips, and `--json`, scripts and CI never ask.
 
 | Option | |
 | --- | --- |
@@ -258,7 +260,7 @@ console.log(formatText(report));
 
 `report.ok` is false when any check failed. `report.results` holds one entry per check with `area`, `status`, `message`, and optional `details` and `fix`. `report.ids` has the IDs found or created: `products` by key, `prices` by name, `webhooks` by URL.
 
-The options match the CLI flags: `apply`, `confirmLive`, `expect`, `sandbox`, `replacePrices`, `only` and `strict`. `storeSecret` takes a function that stores a new webhook signing secret and returns where it went; without it, the secret is in `report.secrets`.
+The options match the CLI flags: `apply`, `confirmLive`, `expect`, `sandbox`, `replacePrices`, `only` and `strict`. `storeSecret` takes a function that stores a new webhook signing secret and returns where it went; without it, the secret is in `report.secrets`. `confirmed` takes the Dashboard steps you have confirmed, such as `{ refunds: "2026-12-26" }`: each passes for 90 days. A step still to check carries `confirm` in its result.
 
 ## How it compares
 
@@ -268,7 +270,7 @@ The options match the CLI flags: `apply`, `confirmLive`, `expect`, `sandbox`, `r
 
 ## What it does not do
 
-Customer emails, team access and creating API keys have no Stripe API, so it lists them for you to confirm.
+Stripe's API doesn't provide customer email settings, team access or the terms of service URL, and can't create API keys. The report lists those steps with links, and keeps your optional record of when you checked them.
 
 ## Tests
 

@@ -3,7 +3,8 @@ import type { Report } from "./index.ts";
 import type { KeyInfo } from "./key.ts";
 import type { Difference } from "./snapshot.ts";
 
-const LABEL: Record<Status, string> = { pass: "PASS", fail: "FAIL", warn: "WARN", skip: "SKIP", todo: "TODO" };
+/** todo prints as CHECK: a step for you to check by hand, which may well be done already. */
+const LABEL: Record<Status, string> = { pass: "PASS ", fail: "FAIL ", warn: "WARN ", skip: "SKIP ", todo: "CHECK" };
 
 /** The report as plain text for a terminal. */
 export function formatText(report: Report): string {
@@ -13,7 +14,7 @@ export function formatText(report: Report): string {
     "",
   ];
   const width = Math.max(8, ...report.results.map((r) => r.area.length)) + 2;
-  const indent = " ".repeat(6 + width);
+  const indent = " ".repeat(7 + width);
   for (const r of report.results) {
     lines.push(`${LABEL[r.status]}  ${r.area.padEnd(width)}${r.message}`);
     for (const detail of r.details ?? []) lines.push(indent + detail);
@@ -34,7 +35,7 @@ export function formatText(report: Report): string {
       [count("fail"), "failed"],
       [count("warn"), "with warnings"],
       [count("skip"), "skipped"],
-      [count("todo"), "to confirm in the Dashboard"],
+      [count("todo"), "to check in the Dashboard"],
     ] as const
   )
     .filter(([n]) => n > 0)

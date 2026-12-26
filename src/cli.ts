@@ -2,8 +2,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createInterface } from "node:readline/promises";
 import { parseArgs, parseEnv } from "node:util";
+import { CONFIRM_DAYS } from "./checks.ts";
 import { validate, type Environment } from "./config.ts";
+import { confirmedFile, readConfirmed, saveConfirmed } from "./confirmed.ts";
 import { formatCompare, type Side } from "./format.ts";
 import { keyGuide } from "./guide.ts";
 import { formatText, preflight, version, type Config, type Mode } from "./index.ts";
@@ -22,6 +25,10 @@ Usage
   stripe-preflight init             write a config from what the account has now
   stripe-preflight compare <a> <b>  show where two environments in the config differ, such as sandbox and live
   stripe-preflight keys             show which Stripe key to create for each environment, and where
+
+Stripe's API doesn't provide some Dashboard settings, such as customer emails and team access.
+The report lists them with a link. At a terminal you can also record that you checked them: optional,
+kept on this machine with the date, and shown for ${CONFIRM_DAYS} days.
 
 Options
   --config <file>     config file (default: stripe-preflight.config.ts, .mts, .mjs, .js or .json);
@@ -46,12 +53,12 @@ Exit codes: 0 all passed (compare: no differences), 1 a check failed (compare: t
 
 const CONFIG_FILES = ["ts", "mts", "mjs", "js", "json"].map((ext) => `stripe-preflight.config.${ext}`);
 
-async function loadConfig(path: string | undefined, cwd: string): Promise<{ config: Config; dir: string }> {
+async function loadConfig(path: string | undefined, cwd: string): Promise<{ config: Config; dir: string; file: string }> {
   const file = path ? resolve(cwd, path) : CONFIG_FILES.map((name) => resolve(cwd, name)).find((f) => existsSync(f));
   if (!file) throw new Error("No config found. Create stripe-preflight.config.ts, run init, or pass --config.");
   if (!existsSync(file)) throw new Error(`Config not found: ${file}`);
   const config = file.endsWith(".json") ? JSON.parse(readFileSync(file, "utf8")) : (await import(pathToFileURL(file).href)).default;
-  return { config: validate(config), dir: dirname(file) };
+  return { config: validate(config), dir: dirname(file), file };
 }
 
 function pickEnv(config: Config, name: string): Environment {
@@ -136,6 +143,8 @@ export type Io = {
   fetch?: typeof fetch;
   /** Asks for a hidden answer. The command asks only when it runs at a terminal. */
   ask?: Ask;
+  /** Asks a yes-or-no question, answered in view. The command asks only when it runs at a terminal. */
+  confirm?: (question: string) => Promise<boolean>;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   out?: (text: string) => void;
@@ -145,6 +154,21 @@ export type Io = {
 /** How this run can ask for a key: the caller's way, or the terminal when there is one. */
 const askOf = (io: Io): Ask | undefined => io.ask ?? (process.stdin.isTTY && process.stderr.isTTY ? askHidden : undefined);
 const errOf = (io: Io) => io.err ?? console.error;
+
+/** Asks a yes-or-no question at the terminal. Only y or yes counts; Enter means no. */
+async function askYes(question: string): Promise<boolean> {
+  const line = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return /^y(es)?$/i.test((await line.question(question)).trim());
+  } finally {
+    line.close();
+  }
+}
+
+const confirmOf = (io: Io) => io.confirm ?? (process.stdin.isTTY && process.stderr.isTTY ? askYes : undefined);
+
+/** A path under your home folder written with ~, as people type it. */
+const tilde = (path: string) => (path.startsWith(homedir() + sep) ? `~/${path.slice(homedir().length + 1)}` : path);
 
 /** Runs the CLI and returns its exit code. */
 export async function main(args: string[], io: Io = {}): Promise<number> {
@@ -198,7 +222,7 @@ async function run(args: string[], io: Io): Promise<number> {
     throw new Error(`Unknown command "${positionals.join(" ")}". Use check, apply, init, compare or keys.`);
   }
 
-  const { config, dir } = await loadConfig(values.config, cwd);
+  const { config, dir, file: configFile } = await loadConfig(values.config, cwd);
   const env = values.env === undefined ? undefined : pickEnv(config, values.env);
   const { key, expect, sandbox } = await keyFor({ flags: values, env, config, dir, cwd, vars, ask: askOf(io), err: errOf(io), hasEnvs: Boolean(config.environments) && !env });
   let storeSecret;
@@ -209,6 +233,9 @@ async function run(args: string[], io: Io): Promise<number> {
     }
     storeSecret = secretStore(env.webhookSecret, dir);
   }
+  // Steps you confirmed by hand count per config and mode: live and test settings are kept apart, and a sandbox is its own account.
+  const store = confirmedFile(vars);
+  const scope = `${configFile} (${sandbox ? "sandbox" : checkKey(key, { expect, sandbox }).mode})`;
   const report = await preflight(config, {
     key,
     apply: command === "apply",
@@ -221,9 +248,23 @@ async function run(args: string[], io: Io): Promise<number> {
     storeSecret,
     // Only an environment says whose key this is. Without one, a restricted key counts as the app's, as before.
     site: env ? Boolean(env.site) : undefined,
+    confirmed: readConfirmed(store, scope),
     fetch: io.fetch,
   });
   out(values.json ? JSON.stringify(report, null, 2) : formatText(report));
+  const ask = values.json ? undefined : confirmOf(io);
+  const open = report.results.flatMap((r) => (r.status === "todo" && r.confirm ? [r.confirm] : []));
+  if (ask && open.length) {
+    const err = errOf(io);
+    err(`\nStripe's API doesn't provide these, so the tool can't detect them. Record the ones you've checked?`);
+    err(`Optional: y saves today's date on this machine as your record for ${CONFIRM_DAYS} days, Enter skips.`);
+    const done: string[] = [];
+    for (const { step, label } of open) if (await ask(`  ${label} (y/N) `)) done.push(step);
+    if (done.length) {
+      saveConfirmed(store, scope, done, new Date().toISOString().slice(0, 10));
+      err(`Recorded in ${tilde(store)}.`);
+    }
+  }
   return report.ok ? 0 : 1;
 }
 
@@ -249,8 +290,7 @@ async function init(values: Values, positionals: string[], cwd: string, vars: No
     // The key file the run used becomes the first environment, so the next run needs only --env.
     // Inside the project it stays relative; elsewhere in your home folder it starts with ~.
     const inProject = relative(dirname(file), keyFile);
-    const short =
-      !inProject.startsWith("..") && !isAbsolute(inProject) ? inProject : keyFile.startsWith(homedir() + sep) ? `~/${keyFile.slice(homedir().length + 1)}` : keyFile;
+    const short = !inProject.startsWith("..") && !isAbsolute(inProject) ? inProject : tilde(keyFile);
     const env: Environment = sandbox ? { sandbox: true } : { mode: info.mode };
     env.keyFile = short;
     if (values["key-var"]) env.keyVar = values["key-var"];

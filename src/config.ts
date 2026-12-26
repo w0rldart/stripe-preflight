@@ -35,16 +35,21 @@ export type ProductSpec = {
   prices: PriceSpec[];
 };
 
-/** Steps only the Dashboard can do. The CLI lists them with a link; it cannot check them. */
+/** Steps only the Dashboard can do. The CLI lists them with a link. done is how a step reads once you confirm it at the terminal. */
 export const DASHBOARD = {
-  receipts: { label: "Customer emails: turn on Successful payments", path: "settings/emails" },
-  refunds: { label: "Customer emails: turn on Refunds", path: "settings/emails" },
+  receipts: { label: "Customer emails: turn on Successful payments", done: "Customer emails: Successful payments on", path: "settings/emails" },
+  refunds: { label: "Customer emails: turn on Refunds", done: "Customer emails: Refunds on", path: "settings/emails" },
   publicDetails: {
     label: "Public details: business name, support email, terms of service URL",
+    done: "Public details set",
     path: "settings/public",
   },
   branding: { label: "Branding: icon, logo and colours for Checkout and emails", path: "settings/branding" },
-  team: { label: "Team: everyone with access uses two-step authentication", path: "settings/team" },
+  team: {
+    label: "Team: everyone with access uses two-step authentication",
+    done: "Team: everyone with access uses two-step authentication",
+    path: "settings/team",
+  },
   restrictedKey: {
     label: "A restricted key for the app, with only the permissions it needs",
     path: "apikeys",
