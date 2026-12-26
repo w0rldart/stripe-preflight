@@ -56,6 +56,7 @@ npx stripe-preflight                      # check: reports, changes nothing
 npx stripe-preflight apply                # also creates or fixes webhooks, payment methods, products and prices
 npx stripe-preflight init                 # writes a config from what the account has now
 npx stripe-preflight compare sandbox live # shows where two environments differ
+npx stripe-preflight keys                 # shows which Stripe key to create for each environment
 ```
 
 The key comes from `STRIPE_SECRET_KEY`. To read it from a file instead:
@@ -64,7 +65,7 @@ The key comes from `STRIPE_SECRET_KEY`. To read it from a file instead:
 npx stripe-preflight --key-file .dev.vars
 ```
 
-The file is read directly, so a key exported in your shell cannot take its place. If the file doesn't exist yet and you run this in a terminal, it asks for the key without showing it, checks that it is of the right mode, and saves the file so only you can read it. In a script or CI it stops instead.
+The file is read directly, so a key exported in your shell cannot take its place. If the file doesn't exist yet and you run this in a terminal, it says which key to create and where, asks for the key without showing it, checks that it is of the right mode, and saves the file so only you can read it. In a script or CI it stops instead.
 
 | Option | |
 | --- | --- |
@@ -141,7 +142,7 @@ export default {
   environments: {
     sandbox: { sandbox: true, keyFile: "~/.config/stripe/shop-test.env" },
     live: { mode: "live", keyFile: "~/.config/stripe/shop-live.env", webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" } },
-    app: { mode: "live", keyFile: "~/.config/stripe/shop-app.env" },
+    app: { mode: "live", keyFile: "~/.config/stripe/shop-app.env", site: true },
   },
   // the rest of the config
 };
@@ -159,11 +160,21 @@ Each environment can set:
 - `sandbox`: `true` for a Stripe sandbox, as with `--sandbox`.
 - `keyFile`: the file that holds the key. `~` is your home folder. A relative path starts at the config file.
 - `keyVar`: the variable in that file. Default `STRIPE_SECRET_KEY`.
+- `site`: `true` for the app's own restricted key. When its key file is missing, and in `keys`, the tool lists the permissions from `permissions` to give it.
 - `webhookSecret`: where `apply` stores the signing secret of a webhook it creates, instead of printing it. `{ file: ".dev.vars" }` sets the line `STRIPE_WEBHOOK_SECRET=...` in that file and keeps every other line. `{ command: "..." }` runs the command with the secret on its input, the way `wrangler secret put` and `gh secret set` read it. The secret and its name are also in `STRIPE_PREFLIGHT_SECRET` and `STRIPE_PREFLIGHT_SECRET_NAME`, for tools that take the value as an argument.
 
 A flag on the command line wins over the environment. `apply` with a live key still needs `--confirm-live`.
 
 If storing fails, the report says why and prints the secret, so it is never lost. A secret that was stored is not printed.
+
+### Which key to create
+
+`npx stripe-preflight keys` lists each environment, whether its key file exists, and which key to create in the Dashboard under Developers, API keys:
+
+- For `check` and `apply`, a key with **Full access, except sensitive operations**. It reaches everything the checks and `apply` touch and cannot move money out. Delete a live one once setup is done; the next run asks for a new one.
+- For an environment with `site: true`, a key with **Custom permissions**: exactly the ones under `permissions`, everything else at None. `--only permissions` then confirms it.
+
+Stripe calls both "secret keys" in the Dashboard, and older accounts show **Create restricted key** instead.
 
 ## Start from an existing account
 
