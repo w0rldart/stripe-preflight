@@ -1,19 +1,30 @@
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs, parseEnv } from "node:util";
+import { validate, type Environment } from "./config.ts";
+import { formatCompare, type Side } from "./format.ts";
 import { formatText, preflight, version, type Config, type Mode } from "./index.ts";
+import { checkKey } from "./key.ts";
+import { resolvePath, secretStore } from "./secrets.ts";
+import { compare, snapshot } from "./snapshot.ts";
+import { createClient } from "./stripe.ts";
 
 const HELP = `stripe-preflight ${version}
 
 Checks that a Stripe account is ready for your app, and sets up what the API allows.
 
 Usage
-  stripe-preflight [check]   report only, changes nothing
-  stripe-preflight apply     also create or fix webhook endpoints, payment methods, products and prices
+  stripe-preflight [check]          report only, changes nothing
+  stripe-preflight apply            also create or fix webhook endpoints, payment methods, products and prices
+  stripe-preflight init             write a config from what the account has now
+  stripe-preflight compare <a> <b>  show where two environments in the config differ, such as sandbox and live
 
 Options
-  --config <file>     config file (default: stripe-preflight.config.ts, .mts, .mjs, .js or .json)
+  --config <file>     config file (default: stripe-preflight.config.ts, .mts, .mjs, .js or .json);
+                      with init, the file to write
+  --env <name>        use an environment from the config: its key file, mode and secret storage
   --env-file <file>   read the key from this file instead of the environment
   --key-var <name>    variable that holds the key (default: STRIPE_SECRET_KEY)
   --expect <mode>     test or live: stop if the key is of the other mode
@@ -28,29 +39,44 @@ Options
   -h, --help          show this help
   -v, --version       show the version
 
-Exit codes: 0 all passed, 1 a check failed, 2 the run could not start.`;
+Exit codes: 0 all passed (compare: no differences), 1 a check failed (compare: they differ),
+2 the run could not start.`;
 
 const CONFIG_FILES = ["ts", "mts", "mjs", "js", "json"].map((ext) => `stripe-preflight.config.${ext}`);
 
-async function loadConfig(path: string | undefined, cwd: string): Promise<Config> {
+async function loadConfig(path: string | undefined, cwd: string): Promise<{ config: Config; dir: string }> {
   const file = path ? resolve(cwd, path) : CONFIG_FILES.map((name) => resolve(cwd, name)).find((f) => existsSync(f));
-  if (!file) throw new Error("No config found. Create stripe-preflight.config.ts or pass --config.");
+  if (!file) throw new Error("No config found. Create stripe-preflight.config.ts, run init, or pass --config.");
   if (!existsSync(file)) throw new Error(`Config not found: ${file}`);
-  if (file.endsWith(".json")) return JSON.parse(readFileSync(file, "utf8"));
-  const mod = await import(pathToFileURL(file).href);
-  return mod.default;
+  const config = file.endsWith(".json") ? JSON.parse(readFileSync(file, "utf8")) : (await import(pathToFileURL(file).href)).default;
+  return { config: validate(config), dir: dirname(file) };
 }
 
-function readKey(envFile: string | undefined, name: string, env: NodeJS.ProcessEnv, cwd: string): string {
-  if (envFile) {
+function pickEnv(config: Config, name: string): Environment {
+  const env = config.environments?.[name];
+  if (env) return env;
+  const known = Object.keys(config.environments ?? {});
+  throw new Error(known.length ? `No environment "${name}". Known: ${known.join(", ")}` : `No environment "${name}": the config has no environments.`);
+}
+
+type Flags = { "env-file"?: string; "key-var"?: string; expect?: string; sandbox?: boolean };
+
+/** The key and mode for a run: flags first, then the environment, then STRIPE_SECRET_KEY. */
+function keyFor(flags: Flags, env: Environment | undefined, dir: string, cwd: string, vars: NodeJS.ProcessEnv, hasEnvs = false) {
+  const name = flags["key-var"] ?? env?.keyVar ?? "STRIPE_SECRET_KEY";
+  const shown = flags["env-file"] ?? env?.envFile;
+  const file = flags["env-file"] ? resolvePath(flags["env-file"], cwd) : env?.envFile ? resolvePath(env.envFile, dir) : undefined;
+  let key: string | undefined;
+  if (file) {
+    if (!existsSync(file)) throw new Error(`Key file not found: ${shown}`);
     // Read the file directly, so a key exported in the shell cannot override it.
-    const key = parseEnv(readFileSync(resolve(cwd, envFile), "utf8"))[name];
-    if (!key) throw new Error(`${envFile} has no ${name}.`);
-    return key;
+    key = parseEnv(readFileSync(file, "utf8"))[name];
+    if (!key) throw new Error(`${shown} has no ${name}.`);
+  } else {
+    key = vars[name];
+    if (!key) throw new Error(`Set ${name}, or pass --env-file${hasEnvs ? " or --env" : ""}.`);
   }
-  const key = env[name];
-  if (!key) throw new Error(`Set ${name}, or pass --env-file.`);
-  return key;
+  return { key, file, expect: (flags.expect ?? env?.mode) as Mode | undefined, sandbox: Boolean(flags.sandbox || env?.sandbox) };
 }
 
 /** What the CLI reads and writes. Tests pass their own; the command uses the process. */
@@ -75,13 +101,15 @@ export async function main(args: string[], io: Io = {}): Promise<number> {
 async function run(args: string[], io: Io): Promise<number> {
   const out = io.out ?? console.log;
   const cwd = io.cwd ?? process.cwd();
+  const vars = io.env ?? process.env;
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
     options: {
       config: { type: "string" },
+      env: { type: "string" },
       "env-file": { type: "string" },
-      "key-var": { type: "string", default: "STRIPE_SECRET_KEY" },
+      "key-var": { type: "string" },
       expect: { type: "string" },
       sandbox: { type: "boolean", default: false },
       "confirm-live": { type: "boolean", default: false },
@@ -97,27 +125,127 @@ async function run(args: string[], io: Io): Promise<number> {
     out(values.help ? HELP : version);
     return 0;
   }
-
-  const command = positionals[0] ?? "check";
-  if (positionals.length > 1 || (command !== "check" && command !== "apply")) {
-    throw new Error(`Unknown command "${positionals.join(" ")}". Use check or apply.`);
-  }
   if (values.expect !== undefined && values.expect !== "test" && values.expect !== "live") {
     throw new Error("--expect takes test or live.");
   }
+  if (values["key-var"] !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(values["key-var"])) {
+    throw new Error("--key-var takes a variable name.");
+  }
 
-  const config = await loadConfig(values.config, cwd);
+  const command = positionals[0] ?? "check";
+  if (command === "init") return init(values, positionals, cwd, vars, io);
+  if (command === "compare") return compareEnvs(values, positionals, cwd, vars, io);
+  if (positionals.length > 1 || (command !== "check" && command !== "apply")) {
+    throw new Error(`Unknown command "${positionals.join(" ")}". Use check, apply, init or compare.`);
+  }
+
+  const { config, dir } = await loadConfig(values.config, cwd);
+  const env = values.env === undefined ? undefined : pickEnv(config, values.env);
+  const { key, expect, sandbox } = keyFor(values, env, dir, cwd, vars, Boolean(config.environments) && !env);
+  let storeSecret;
+  if (command === "apply" && env?.webhookSecret) {
+    const names = (config.webhooks ?? []).map((hook) => hook.secretName ?? "STRIPE_WEBHOOK_SECRET");
+    if (new Set(names).size < names.length) {
+      throw new Error("Each webhook needs its own secretName when an environment stores signing secrets.");
+    }
+    storeSecret = secretStore(env.webhookSecret, dir);
+  }
   const report = await preflight(config, {
-    key: readKey(values["env-file"], values["key-var"], io.env ?? process.env, cwd),
+    key,
     apply: command === "apply",
     confirmLive: values["confirm-live"],
-    expect: values.expect as Mode | undefined,
-    sandbox: values.sandbox,
+    expect,
+    sandbox,
     replacePrices: values["replace-prices"],
     only: values.only?.split(",").map((name) => name.trim()).filter(Boolean),
     strict: values.strict,
+    storeSecret,
     fetch: io.fetch,
   });
   out(values.json ? JSON.stringify(report, null, 2) : formatText(report));
   return report.ok ? 0 : 1;
+}
+
+type Values = Flags & { config?: string; env?: string; json?: boolean };
+
+/** The default list of Dashboard steps, for a new config to trim. */
+const DASHBOARD_STEPS = ["receipts", "refunds", "publicDetails", "branding", "team", "restrictedKey"] as const;
+
+/** Writes a config from what the account has now. Changes nothing in Stripe. */
+async function init(values: Values, positionals: string[], cwd: string, vars: NodeJS.ProcessEnv, io: Io): Promise<number> {
+  if (positionals.length > 1) throw new Error("init takes no other arguments.");
+  if (values.env !== undefined) throw new Error("init writes the config, so it has no environments yet. Pass --env-file.");
+  const file = resolve(cwd, values.config ?? CONFIG_FILES[0]!);
+  const existing = values.config ? (existsSync(file) ? file : undefined) : CONFIG_FILES.map((name) => resolve(cwd, name)).find((f) => existsSync(f));
+  if (existing) throw new Error(`${relative(cwd, existing)} exists. init writes a new config; pass --config <file> to write it elsewhere.`);
+
+  const { key, file: keyFile, expect, sandbox } = keyFor(values, undefined, cwd, cwd, vars);
+  const info = checkKey(key, { expect, sandbox });
+  const snap = await snapshot(createClient(key.trim(), { fetch: io.fetch }), info, sandbox);
+
+  const config: Config = {};
+  if (keyFile) {
+    // The key file the run used becomes the first environment, so the next run needs only --env.
+    // Inside the project it stays relative; elsewhere in your home folder it starts with ~.
+    const inProject = relative(dirname(file), keyFile);
+    const short =
+      !inProject.startsWith("..") && !isAbsolute(inProject) ? inProject : keyFile.startsWith(homedir() + sep) ? `~/${keyFile.slice(homedir().length + 1)}` : keyFile;
+    const env: Environment = sandbox ? { sandbox: true } : { mode: info.mode };
+    env.envFile = short;
+    if (values["key-var"]) env.keyVar = values["key-var"];
+    config.environments = { [sandbox ? "sandbox" : info.mode]: env };
+  }
+  Object.assign(config, snap.config, { dashboard: [...DASHBOARD_STEPS] });
+
+  const mode = sandbox ? "sandbox" : `${info.mode} mode`;
+  const json = JSON.stringify(config, null, 2);
+  const text = file.endsWith(".json")
+    ? `${json}\n`
+    : [
+        `// Read from ${snap.name} (${mode}) by stripe-preflight init on ${new Date().toISOString().slice(0, 10)}.`,
+        "// Review it before you run apply: apply changes the account to match this file.",
+        ...(snap.notes.length ? ["//", ...snap.notes.map((n) => `// ${n}`)] : []),
+        `export default ${json.replace(/^(\s*)"([A-Za-z_$][\w$]*)":/gm, "$1$2:")};`,
+        "",
+      ].join("\n");
+  writeFileSync(file, text);
+
+  const count = (n: number | undefined, what: string) => (n ? `${n} ${what}${n === 1 ? "" : "s"}` : undefined);
+  const parts = [
+    count(config.webhooks?.length, "webhook"),
+    count(config.paymentMethods?.length, "payment method"),
+    count(config.catalog?.products.length, "product"),
+    count(Object.keys(config.permissions ?? {}).length, "permission"),
+  ].filter(Boolean);
+  const lines = [`Wrote ${relative(cwd, file)} from ${snap.name} (${mode})${parts.length ? `: ${parts.join(", ")}` : ""}.`];
+  if (snap.notes.length) lines.push("", ...snap.notes);
+  lines.push("", `Review it, then run: stripe-preflight${config.environments ? ` --env ${Object.keys(config.environments)[0]}` : ""}`);
+  (io.out ?? console.log)(values.json ? JSON.stringify({ file, config, notes: snap.notes }, null, 2) : lines.join("\n"));
+  return 0;
+}
+
+/** Reads two environments and reports where they differ. Changes nothing in Stripe. */
+async function compareEnvs(values: Values, positionals: string[], cwd: string, vars: NodeJS.ProcessEnv, io: Io): Promise<number> {
+  const names = positionals.slice(1);
+  if (names.length !== 2) throw new Error("compare takes two environment names, such as: stripe-preflight compare sandbox live");
+  if (values.env !== undefined || values["env-file"] !== undefined) {
+    throw new Error("compare reads each environment's own key file, so it takes no --env or --env-file.");
+  }
+  const { config, dir } = await loadConfig(values.config, cwd);
+  const sides = await Promise.all(
+    names.map(async (name) => {
+      const { key, expect, sandbox } = keyFor({ "key-var": values["key-var"] }, pickEnv(config, name), dir, cwd, vars);
+      const info = checkKey(key, { expect, sandbox });
+      return { name, key: info, sandbox, snap: await snapshot(createClient(key.trim(), { fetch: io.fetch }), info, sandbox) };
+    }),
+  );
+  const [a, b] = sides as [(typeof sides)[0], (typeof sides)[0]];
+  const diffs = compare(a.snap.config, b.snap.config, [a.name, b.name]);
+  const side = (s: typeof a): Side => ({ name: s.name, key: s.key, sandbox: s.sandbox, notes: s.snap.notes });
+  (io.out ?? console.log)(
+    values.json
+      ? JSON.stringify({ version, sides: [side(a), side(b)], differences: diffs }, null, 2)
+      : formatCompare(version, [side(a), side(b)], diffs),
+  );
+  return diffs.some((d) => d.status === "diff") ? 1 : 0;
 }

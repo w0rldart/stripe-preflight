@@ -1,5 +1,7 @@
 import type { Status } from "./checks.ts";
 import type { Report } from "./index.ts";
+import type { KeyInfo } from "./key.ts";
+import type { Difference } from "./snapshot.ts";
 
 const LABEL: Record<Status, string> = { pass: "PASS", fail: "FAIL", warn: "WARN", skip: "SKIP", todo: "TODO" };
 
@@ -38,5 +40,25 @@ export function formatText(report: Report): string {
     .filter(([n]) => n > 0)
     .map(([n, what]) => `${n} ${what}`);
   lines.push("", summary.length ? `${summary.join(", ")}.` : "All checks passed.");
+  return lines.join("\n");
+}
+
+export type Side = { name: string; key: KeyInfo; sandbox: boolean; notes: string[] };
+
+const SAME: Record<Difference["status"], string> = { same: "SAME", diff: "DIFF", skip: "SKIP" };
+
+/** Two accounts side by side, as plain text. */
+export function formatCompare(version: string, sides: [Side, Side], diffs: Difference[]): string {
+  const about = (s: Side) => `${s.name} (${s.sandbox ? "sandbox" : `${s.key.mode} mode`}, ${s.key.type})`;
+  const lines = [`stripe-preflight ${version}: ${about(sides[0])} against ${about(sides[1])}`, ""];
+  const width = Math.max(8, ...diffs.map((d) => d.area.length)) + 2;
+  for (const d of diffs) {
+    lines.push(`${SAME[d.status]}  ${d.area.padEnd(width)}${d.message}`);
+    for (const detail of d.details ?? []) lines.push(" ".repeat(6 + width) + detail);
+  }
+  const notes = sides.flatMap((s) => s.notes.map((n) => `${s.name}: ${n}`));
+  if (notes.length) lines.push("", "Notes:", ...notes.map((n) => `  ${n}`));
+  const n = diffs.filter((d) => d.status === "diff").length;
+  lines.push("", n ? `${n} difference${n === 1 ? "" : "s"}.` : "No differences.");
   return lines.join("\n");
 }
