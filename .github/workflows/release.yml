@@ -1,0 +1,41 @@
+name: Release
+
+# Publishes to npm when you push a version tag, such as v0.2.0.
+# npm's trusted publishing lets this workflow in, so the repository holds no npm token,
+# and npm adds provenance: proof that the package was built here.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11
+      - name: The tag matches package.json
+        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      # The first version is published by hand, since npm needs the package to exist
+      # before it trusts this workflow. Its tag then finds it on npm and stops here.
+      - name: Skip a version already on npm
+        id: npm
+        run: |
+          if [ -n "$(npm view "$(node -p "require('./package.json').name")@${GITHUB_REF_NAME#v}" version 2> /dev/null)" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+      - run: npm ci
+        if: steps.npm.outputs.published != 'true'
+      # prepublishOnly runs the typecheck, the tests and the build first.
+      - run: npm publish
+        if: steps.npm.outputs.published != 'true'
