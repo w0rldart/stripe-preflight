@@ -1,3 +1,5 @@
+import type { Mode } from "./key.ts";
+
 export type Access = "read" | "write";
 
 export type WebhookSpec = {
@@ -8,6 +10,8 @@ export type WebhookSpec = {
   apiVersion?: string;
   description?: string;
   metadata?: Record<string, string>;
+  /** The variable your app reads this endpoint's signing secret from. Default STRIPE_WEBHOOK_SECRET. */
+  secretName?: string;
 };
 
 export type PriceSpec = {
@@ -68,7 +72,23 @@ export const RESOURCES: Record<string, string> = {
   webhook_endpoints: "/v1/webhook_endpoints",
 };
 
+/** One Stripe account and mode you run against, picked with --env. */
+export type Environment = {
+  /** Stop unless the key is of this mode. */
+  mode?: Mode;
+  /** The key is from a Stripe sandbox, as with --sandbox. */
+  sandbox?: boolean;
+  /** Read the key from this file. ~ is your home folder; a relative path starts at the config file. */
+  envFile?: string;
+  /** The variable that holds the key. Default STRIPE_SECRET_KEY. */
+  keyVar?: string;
+  /** Where apply stores the signing secret of a webhook it creates, instead of printing it. */
+  webhookSecret?: { file: string } | { command: string };
+};
+
 export type Config = {
+  /** Named accounts and modes, such as sandbox and live. */
+  environments?: Record<string, Environment>;
   /** Public details Stripe should hold. Read with a secret key; restricted keys cannot read the account. */
   account?: { country?: string; businessName?: string; supportEmail?: string; url?: string };
   webhooks?: WebhookSpec[];
@@ -93,6 +113,7 @@ export function defineConfig(config: Config): Config {
 }
 
 const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isVarName = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v);
 
 /** Throws on the first mistake, naming the field, so a typo never passes as "nothing to check". */
 export function validate(input: unknown): Config {
@@ -101,8 +122,28 @@ export function validate(input: unknown): Config {
   };
   if (!input || typeof input !== "object") fail("export an object");
   const config = input as Record<string, any>;
-  const known = ["account", "webhooks", "paymentMethods", "catalog", "permissions", "deliveries", "dashboard"];
+  const known = ["environments", "account", "webhooks", "paymentMethods", "catalog", "permissions", "deliveries", "dashboard"];
   for (const field of Object.keys(config)) if (!known.includes(field)) fail(`unknown field "${field}"`);
+
+  if (config.environments !== undefined && (typeof config.environments !== "object" || config.environments === null)) {
+    fail("environments takes an object of named environments");
+  }
+  for (const [name, env] of Object.entries<any>(config.environments ?? {})) {
+    const at = `environments.${name}`;
+    if (!env || typeof env !== "object") fail(`${at} takes an object`);
+    for (const field of Object.keys(env)) {
+      if (!["mode", "sandbox", "envFile", "keyVar", "webhookSecret"].includes(field)) fail(`${at}: unknown field "${field}"`);
+    }
+    if (env.mode !== undefined && env.mode !== "test" && env.mode !== "live") fail(`${at}.mode takes "test" or "live"`);
+    if (env.sandbox !== undefined && typeof env.sandbox !== "boolean") fail(`${at}.sandbox takes true or false`);
+    if (env.sandbox && env.mode === "live") fail(`${at}: a sandbox has test keys only, so it cannot be live`);
+    if (env.envFile !== undefined && !isText(env.envFile)) fail(`${at}.envFile takes a file path`);
+    if (env.keyVar !== undefined && !isVarName(env.keyVar)) fail(`${at}.keyVar takes a variable name`);
+    const target = env.webhookSecret;
+    if (target !== undefined && !(target && typeof target === "object" && isText(target.file) !== isText(target.command))) {
+      fail(`${at}.webhookSecret takes { file } or { command }`);
+    }
+  }
 
   for (const [i, hook] of (config.webhooks ?? []).entries()) {
     const url = hook?.url;
@@ -110,6 +151,7 @@ export function validate(input: unknown): Config {
     if (!Array.isArray(hook.events) || !hook.events.length || !hook.events.every(isText)) {
       fail(`webhooks[${i}].events needs at least one event name`);
     }
+    if (hook.secretName !== undefined && !isVarName(hook.secretName)) fail(`webhooks[${i}].secretName takes a variable name`);
   }
   if (config.paymentMethods && !(Array.isArray(config.paymentMethods) && config.paymentMethods.every(isText))) {
     fail("paymentMethods takes a list of names");

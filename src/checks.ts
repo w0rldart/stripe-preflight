@@ -1,6 +1,6 @@
-import { DASHBOARD, RESOURCES, type Config, type WebhookSpec } from "./config.ts";
+import { DASHBOARD, RESOURCES, type Access, type Config, type WebhookSpec } from "./config.ts";
 import type { KeyInfo } from "./key.ts";
-import { StripeApiError, missingPermission, type Client } from "./stripe.ts";
+import { StripeApiError, missingPermission, type Client, type StripeAnswer } from "./stripe.ts";
 
 export type Status = "pass" | "fail" | "warn" | "skip" | "todo";
 
@@ -12,7 +12,8 @@ export type Result = {
   fix?: string;
 };
 
-export type Secret = { label: string; value: string };
+/** A value Stripe shows once. name is the variable the app reads it from. */
+export type Secret = { label: string; name: string; value: string };
 
 /** IDs of what the run found or created: products by key, prices by name, webhooks by URL. */
 export type Ids = {
@@ -30,8 +31,10 @@ export type Context = {
   /** With apply: archive a price whose amount changed and create the new one. */
   replacePrices: boolean;
   now: () => number;
-  /** Values Stripe shows once, such as a new webhook signing secret. */
+  /** Values Stripe shows once, such as a new webhook signing secret, that were not stored. */
   secrets: Secret[];
+  /** Stores a secret and says where it went, such as "in .dev.vars as STRIPE_WEBHOOK_SECRET". */
+  storeSecret?: (secret: Secret) => Promise<string>;
   ids: Ids;
 };
 
@@ -115,8 +118,20 @@ async function webhook(spec: WebhookSpec, url: string, found: any[], ctx: Contex
       metadata: { ...TAG, ...spec.metadata },
     });
     ctx.ids.webhooks[url] = created.id;
-    ctx.secrets.push({ label: `Signing secret for ${url}`, value: created.secret });
-    return { area, status: "pass", message: `${url}: created ${created.id}` };
+    const secret = { label: `Signing secret for ${url}`, name: spec.secretName ?? "STRIPE_WEBHOOK_SECRET", value: created.secret };
+    const head = `${url}: created ${created.id}`;
+    if (!ctx.storeSecret) {
+      ctx.secrets.push(secret);
+      return { area, status: "pass", message: head };
+    }
+    try {
+      return { area, status: "pass", message: `${head}, signing secret stored ${await ctx.storeSecret(secret)}` };
+    } catch (err) {
+      // Stripe shows the secret only now, so it must not be lost: print it instead.
+      ctx.secrets.push(secret);
+      const why = err instanceof Error ? err.message : String(err);
+      return { area, status: "warn", message: `${head}, but the signing secret was not stored`, details: [why], fix: "Store the secret printed below yourself." };
+    }
   }
   ctx.ids.webhooks[url] = endpoint.id;
 
@@ -225,14 +240,7 @@ export const permissions: Check = async (config, ctx) => {
   const missing: string[] = [];
   const odd: string[] = [];
   for (const [resource, access] of wanted) {
-    const path = RESOURCES[resource]!;
-    // A write probe sends a parameter Stripe rejects. A 400 means the key passed the permission check
-    // and nothing was created; a 403 means the permission is missing.
-    const res =
-      access === "read"
-        ? await ctx.client.request("GET", path, { limit: 1 })
-        : await ctx.client.request("POST", path, { preflight_probe: 1 });
-    if (res.status === 401) throw new StripeApiError(401, res.body?.error);
+    const res = await probe(ctx.client, resource, access);
     if (res.status === 403) {
       const rak = missingPermission(res.body?.error?.message ?? "");
       missing.push(`${resource} ${access}${rak ? ` (Stripe asks for ${rak})` : ""}`);
@@ -249,6 +257,18 @@ export const permissions: Check = async (config, ctx) => {
   if (odd.length) return [{ area, status: "warn", message: "some probes were inconclusive", details: odd }];
   return [{ area, status: "pass", message: wanted.map(([r, a]) => `${r} ${a}`).join(", ") }];
 };
+
+/**
+ * Tests one permission of a restricted key. A write probe sends a parameter Stripe rejects: a 400 means
+ * the key passed the permission check and nothing was created; a 403 means the permission is missing.
+ */
+export async function probe(client: Client, resource: string, access: Access): Promise<StripeAnswer> {
+  const path = RESOURCES[resource]!;
+  const res =
+    access === "read" ? await client.request("GET", path, { limit: 1 }) : await client.request("POST", path, { preflight_probe: 1 });
+  if (res.status === 401) throw new StripeApiError(401, res.body?.error);
+  return res;
+}
 
 export const deliveries: Check = async (config, ctx) => {
   if (config.deliveries === false) return [];
@@ -272,14 +292,55 @@ export const deliveries: Check = async (config, ctx) => {
   ];
 };
 
-export const dashboard: Check = async (config, ctx) =>
-  (config.dashboard ?? []).map((item): Result => {
+/**
+ * Steps done in the Dashboard. Stripe's API shows only two of them: branding, on the account object,
+ * and a restricted key, when this run uses one. The rest stay on the list for you to confirm.
+ */
+export const dashboard: Check = async (config, ctx) => {
+  const items = config.dashboard ?? [];
+  const branding = items.includes("branding") ? await readBranding(ctx) : undefined;
+  return items.map((item): Result => {
     if (typeof item !== "string") return { area: "dashboard", status: "todo", message: item.label, details: [item.url] };
     const step = DASHBOARD[item];
-    return {
+    const todo = (message: string = UNREADABLE.has(item) ? `${step.label} ${CANNOT_READ}` : step.label): Result => ({
       area: "dashboard",
       status: "todo",
-      message: step.label,
+      message,
       details: [link(step.path, ctx, "perMode" in step && step.perMode)],
-    };
+    });
+    if (item === "restrictedKey" && ctx.key.restricted) {
+      return { area: "dashboard", status: "pass", message: "A restricted key for the app: this run uses one" };
+    }
+    if (item === "branding" && branding) {
+      const missing = strings([!(branding.icon || branding.logo) && "icon or logo", !branding.primary_color && "brand colour"]);
+      return missing.length
+        ? todo(`Branding: missing ${missing.join(" and ")}, for Checkout and emails`)
+        : { area: "dashboard", status: "pass", message: `Branding: ${branding.logo ? "logo" : "icon"} and colour ${branding.primary_color} set` };
+    }
+    if (item === "publicDetails") {
+      // The account check covers the business name and support email when the config names them, and
+      // a sandbox has its own. The terms of service URL has no API, and Checkout needs it to ask for consent.
+      const fields = strings([
+        !ctx.sandbox && !config.account?.businessName && "business name",
+        !ctx.sandbox && !config.account?.supportEmail && "support email",
+        "terms of service URL",
+      ]);
+      return todo(`Public details: ${fields.join(", ")} ${CANNOT_READ}`);
+    }
+    return todo();
   });
+};
+
+/** Dashboard steps Stripe's API has no way to read, so the report says so next to each. */
+const UNREADABLE = new Set(["receipts", "refunds", "publicDetails", "team"]);
+const CANNOT_READ = "(the API cannot read it)";
+
+/** The account's branding settings, or undefined when this key cannot read the account. */
+async function readBranding(ctx: Context): Promise<Record<string, unknown> | undefined> {
+  try {
+    return (await ctx.client.get("/v1/account")).settings?.branding ?? {};
+  } catch (err) {
+    if (err instanceof StripeApiError && err.status === 403) return undefined;
+    throw err;
+  }
+}
