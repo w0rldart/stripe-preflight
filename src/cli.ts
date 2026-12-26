@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,7 +25,7 @@ Options
   --config <file>     config file (default: stripe-preflight.config.ts, .mts, .mjs, .js or .json);
                       with init, the file to write
   --env <name>        use an environment from the config: its key file, mode and secret storage
-  --env-file <file>   read the key from this file instead of the environment
+  --key-file <file>   read the key from this file instead of the environment
   --key-var <name>    variable that holds the key (default: STRIPE_SECRET_KEY)
   --expect <mode>     test or live: stop if the key is of the other mode
   --sandbox           the key is from a Stripe sandbox, which keeps its own public details:
@@ -59,34 +59,86 @@ function pickEnv(config: Config, name: string): Environment {
   throw new Error(known.length ? `No environment "${name}". Known: ${known.join(", ")}` : `No environment "${name}": the config has no environments.`);
 }
 
-type Flags = { "env-file"?: string; "key-var"?: string; expect?: string; sandbox?: boolean };
+type Flags = { "key-file"?: string; "key-var"?: string; expect?: string; sandbox?: boolean };
+
+/** Where a run gets its key: the flags, the environment, the shell, and a way to ask for one. */
+type KeySource = { flags: Flags; env?: Environment; dir: string; cwd: string; vars: NodeJS.ProcessEnv; ask?: Ask; err: (text: string) => void; hasEnvs?: boolean };
 
 /** The key and mode for a run: flags first, then the environment, then STRIPE_SECRET_KEY. */
-function keyFor(flags: Flags, env: Environment | undefined, dir: string, cwd: string, vars: NodeJS.ProcessEnv, hasEnvs = false) {
+async function keyFor({ flags, env, dir, cwd, vars, ask, err, hasEnvs = false }: KeySource) {
   const name = flags["key-var"] ?? env?.keyVar ?? "STRIPE_SECRET_KEY";
-  const shown = flags["env-file"] ?? env?.envFile;
-  const file = flags["env-file"] ? resolvePath(flags["env-file"], cwd) : env?.envFile ? resolvePath(env.envFile, dir) : undefined;
+  const shown = flags["key-file"] ?? env?.keyFile;
+  const file = flags["key-file"] ? resolvePath(flags["key-file"], cwd) : env?.keyFile ? resolvePath(env.keyFile, dir) : undefined;
+  const expect = (flags.expect ?? env?.mode) as Mode | undefined;
+  const sandbox = Boolean(flags.sandbox || env?.sandbox);
   let key: string | undefined;
-  if (file) {
-    if (!existsSync(file)) throw new Error(`Key file not found: ${shown}`);
+  if (file && !existsSync(file)) {
+    if (!ask) throw new Error(`Key file not found: ${shown}. Run this in a terminal to paste the key, or create the file with the line ${name}=...`);
+    // At a terminal, ask for the key and save it, so nobody has to make the file by hand.
+    const kind = sandbox ? "sandbox" : expect ?? "secret";
+    const prefix = expect === "live" ? "sk_live_" : expect === "test" || sandbox ? "sk_test_" : "sk_";
+    key = (await ask(`${shown} doesn't exist.\nPaste the ${kind} key (${prefix}... or rk_...), it won't show: `)).trim();
+    checkKey(key, { expect, sandbox });
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    // wx: never overwrite a file that appeared meanwhile. 0600: readable only by you.
+    writeFileSync(file, `${name}=${key}\n`, { mode: 0o600, flag: "wx" });
+    err(`Saved to ${shown}, readable only by you.`);
+  } else if (file) {
     // Read the file directly, so a key exported in the shell cannot override it.
     key = parseEnv(readFileSync(file, "utf8"))[name];
     if (!key) throw new Error(`${shown} has no ${name}.`);
   } else {
     key = vars[name];
-    if (!key) throw new Error(`Set ${name}, or pass --env-file${hasEnvs ? " or --env" : ""}.`);
+    if (!key) throw new Error(`Set ${name}, or pass --key-file${hasEnvs ? " or --env" : ""}.`);
   }
-  return { key, file, expect: (flags.expect ?? env?.mode) as Mode | undefined, sandbox: Boolean(flags.sandbox || env?.sandbox) };
+  return { key, file, expect, sandbox };
 }
+
+/** Asks a question at the terminal and returns the answer without showing it. */
+export type Ask = (question: string) => Promise<string>;
+
+/** Reads a hidden answer from the terminal: nothing is echoed, Ctrl+C cancels. */
+const askHidden: Ask = (question) =>
+  new Promise((done, failed) => {
+    const { stdin, stderr } = process;
+    let value = "";
+    const finish = (error?: Error) => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      stderr.write("\n");
+      if (error) failed(error);
+      else done(value);
+    };
+    const onData = (chunk: string) => {
+      for (const ch of chunk) {
+        if (ch === "\r" || ch === "\n") return finish();
+        if (ch === "\u0003" || ch === "\u0004") return finish(new Error("Cancelled."));
+        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
+        else if (ch >= " ") value += ch;
+      }
+    };
+    stderr.write(question);
+    stdin.setEncoding("utf8");
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.on("data", onData);
+  });
 
 /** What the CLI reads and writes. Tests pass their own; the command uses the process. */
 export type Io = {
   fetch?: typeof fetch;
+  /** Asks for a hidden answer. The command asks only when it runs at a terminal. */
+  ask?: Ask;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   out?: (text: string) => void;
   err?: (text: string) => void;
 };
+
+/** How this run can ask for a key: the caller's way, or the terminal when there is one. */
+const askOf = (io: Io): Ask | undefined => io.ask ?? (process.stdin.isTTY && process.stderr.isTTY ? askHidden : undefined);
+const errOf = (io: Io) => io.err ?? console.error;
 
 /** Runs the CLI and returns its exit code. */
 export async function main(args: string[], io: Io = {}): Promise<number> {
@@ -108,7 +160,7 @@ async function run(args: string[], io: Io): Promise<number> {
     options: {
       config: { type: "string" },
       env: { type: "string" },
-      "env-file": { type: "string" },
+      "key-file": { type: "string" },
       "key-var": { type: "string" },
       expect: { type: "string" },
       sandbox: { type: "boolean", default: false },
@@ -141,7 +193,7 @@ async function run(args: string[], io: Io): Promise<number> {
 
   const { config, dir } = await loadConfig(values.config, cwd);
   const env = values.env === undefined ? undefined : pickEnv(config, values.env);
-  const { key, expect, sandbox } = keyFor(values, env, dir, cwd, vars, Boolean(config.environments) && !env);
+  const { key, expect, sandbox } = await keyFor({ flags: values, env, dir, cwd, vars, ask: askOf(io), err: errOf(io), hasEnvs: Boolean(config.environments) && !env });
   let storeSecret;
   if (command === "apply" && env?.webhookSecret) {
     const names = (config.webhooks ?? []).map((hook) => hook.secretName ?? "STRIPE_WEBHOOK_SECRET");
@@ -174,12 +226,12 @@ const DASHBOARD_STEPS = ["receipts", "refunds", "publicDetails", "branding", "te
 /** Writes a config from what the account has now. Changes nothing in Stripe. */
 async function init(values: Values, positionals: string[], cwd: string, vars: NodeJS.ProcessEnv, io: Io): Promise<number> {
   if (positionals.length > 1) throw new Error("init takes no other arguments.");
-  if (values.env !== undefined) throw new Error("init writes the config, so it has no environments yet. Pass --env-file.");
+  if (values.env !== undefined) throw new Error("init writes the config, so it has no environments yet. Pass --key-file.");
   const file = resolve(cwd, values.config ?? CONFIG_FILES[0]!);
   const existing = values.config ? (existsSync(file) ? file : undefined) : CONFIG_FILES.map((name) => resolve(cwd, name)).find((f) => existsSync(f));
   if (existing) throw new Error(`${relative(cwd, existing)} exists. init writes a new config; pass --config <file> to write it elsewhere.`);
 
-  const { key, file: keyFile, expect, sandbox } = keyFor(values, undefined, cwd, cwd, vars);
+  const { key, file: keyFile, expect, sandbox } = await keyFor({ flags: values, dir: cwd, cwd, vars, ask: askOf(io), err: errOf(io) });
   const info = checkKey(key, { expect, sandbox });
   const snap = await snapshot(createClient(key.trim(), { fetch: io.fetch }), info, sandbox);
 
@@ -191,7 +243,7 @@ async function init(values: Values, positionals: string[], cwd: string, vars: No
     const short =
       !inProject.startsWith("..") && !isAbsolute(inProject) ? inProject : keyFile.startsWith(homedir() + sep) ? `~/${keyFile.slice(homedir().length + 1)}` : keyFile;
     const env: Environment = sandbox ? { sandbox: true } : { mode: info.mode };
-    env.envFile = short;
+    env.keyFile = short;
     if (values["key-var"]) env.keyVar = values["key-var"];
     config.environments = { [sandbox ? "sandbox" : info.mode]: env };
   }
@@ -228,13 +280,17 @@ async function init(values: Values, positionals: string[], cwd: string, vars: No
 async function compareEnvs(values: Values, positionals: string[], cwd: string, vars: NodeJS.ProcessEnv, io: Io): Promise<number> {
   const names = positionals.slice(1);
   if (names.length !== 2) throw new Error("compare takes two environment names, such as: stripe-preflight compare sandbox live");
-  if (values.env !== undefined || values["env-file"] !== undefined) {
-    throw new Error("compare reads each environment's own key file, so it takes no --env or --env-file.");
+  if (values.env !== undefined || values["key-file"] !== undefined) {
+    throw new Error("compare reads each environment's own key file, so it takes no --env or --key-file.");
   }
   const { config, dir } = await loadConfig(values.config, cwd);
+  // Keys one at a time, so two questions never share the terminal; then both accounts at once.
+  const keys = [];
+  for (const name of names) {
+    keys.push({ name, ...(await keyFor({ flags: { "key-var": values["key-var"] }, env: pickEnv(config, name), dir, cwd, vars, ask: askOf(io), err: errOf(io) })) });
+  }
   const sides = await Promise.all(
-    names.map(async (name) => {
-      const { key, expect, sandbox } = keyFor({ "key-var": values["key-var"] }, pickEnv(config, name), dir, cwd, vars);
+    keys.map(async ({ name, key, expect, sandbox }) => {
       const info = checkKey(key, { expect, sandbox });
       return { name, key: info, sandbox, snap: await snapshot(createClient(key.trim(), { fetch: io.fetch }), info, sandbox) };
     }),

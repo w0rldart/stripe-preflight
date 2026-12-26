@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
@@ -66,11 +66,11 @@ test("exits 2 with a plain message when it cannot start", async () => {
 
   const noKey = await run([]);
   assert.equal(noKey.code, 2);
-  assert.match(noKey.err, /Set STRIPE_SECRET_KEY, or pass --env-file/);
+  assert.match(noKey.err, /Set STRIPE_SECRET_KEY, or pass --key-file/);
 
   // The file wins over the shell, so this run is live and apply is refused.
   writeFileSync(join(cwd, ".dev.vars"), "STRIPE_SECRET_KEY=sk_live_abc\n");
-  const live = await run(["apply", "--env-file", ".dev.vars"], { env: { STRIPE_SECRET_KEY: "sk_test_shell" } });
+  const live = await run(["apply", "--key-file", ".dev.vars"], { env: { STRIPE_SECRET_KEY: "sk_test_shell" } });
   assert.equal(live.code, 2);
   assert.match(live.err, /without --confirm-live/);
 });
@@ -110,11 +110,15 @@ test("the installed command runs", () => {
   const res = spawnSync(process.execPath, [bin, "--version"], { encoding: "utf8" });
   assert.equal(res.status, 0);
   assert.equal(res.stdout.trim(), "0.1.0");
+  // Node reads --env-file for itself even after the script name, which is why the flag is --key-file.
+  const missing = spawnSync(process.execPath, [bin, "--key-file", "missing.env"], { encoding: "utf8", cwd: shop().cwd });
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /^stripe-preflight: Key file not found: missing\.env/);
 });
 
 test("--env takes the key file and mode from the config, relative to the config's folder", async () => {
   const { cwd, run } = shop({
-    environments: { live: { mode: "live", envFile: "keys/live.env" }, local: { sandbox: true, envFile: "keys/test.env", keyVar: "SK" } },
+    environments: { live: { mode: "live", keyFile: "keys/live.env" }, local: { sandbox: true, keyFile: "keys/test.env", keyVar: "SK" } },
     webhooks: [{ url: URL_, events: EVENTS }],
     deliveries: false,
   });
@@ -127,12 +131,12 @@ test("--env takes the key file and mode from the config, relative to the config'
   assert.equal(local.code, 1);
   assert.match(local.out, /^stripe-preflight 0\.1\.0: sandbox, secret key$/m);
   // A flag still wins over the environment.
-  assert.match((await run(["--env", "local", "--env-file", "missing.env"])).err, /Key file not found: missing\.env/);
+  assert.match((await run(["--env", "local", "--key-file", "missing.env"])).err, /Key file not found: missing\.env/);
 });
 
 test("apply stores a new signing secret in the environment's file and does not print it", async () => {
   const { cwd, run } = shop({
-    environments: { local: { envFile: ".dev.vars", webhookSecret: { file: ".dev.vars" } } },
+    environments: { local: { keyFile: ".dev.vars", webhookSecret: { file: ".dev.vars" } } },
     webhooks: [{ url: URL_, events: EVENTS }],
     deliveries: false,
   });
@@ -147,7 +151,7 @@ test("apply stores a new signing secret in the environment's file and does not p
 test("apply pipes a new signing secret to the environment's command, and prints it if the command fails", async () => {
   const save = `node -e "process.stdin.pipe(require('fs').createWriteStream(process.env.STRIPE_PREFLIGHT_SECRET_NAME + '.txt'))"`;
   const config = (command: string) => ({
-    environments: { live: { envFile: "k.env", webhookSecret: { command } } },
+    environments: { live: { keyFile: "k.env", webhookSecret: { command } } },
     webhooks: [{ url: URL_, events: EVENTS, secretName: "HOOK" }],
     deliveries: false,
   });
@@ -205,7 +209,7 @@ test("init writes a config from the account, with the key file as its first envi
   writeFileSync(join(cwd, "live.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
   const out: string[] = [];
   const io = { cwd, env: {}, fetch: twoAccounts, out: (t: string) => out.push(t), err: (t: string) => out.push(t) };
-  assert.equal(await main(["init", "--env-file", "live.env"], io), 0);
+  assert.equal(await main(["init", "--key-file", "live.env"], io), 0);
   assert.match(out.join("\n"), /Wrote stripe-preflight\.config\.ts from Example Shop \(live mode\): 1 webhook, 3 payment methods, 1 product\./);
   assert.match(out.join("\n"), /catalog: left out 1 active product without preflight_key in metadata: Old thing \(prod_2\)/);
   assert.match(out.join("\n"), /catalog: left out 1 price without a fixed amount: price_tiered/);
@@ -213,7 +217,7 @@ test("init writes a config from the account, with the key file as its first envi
   const text = readFileSync(join(cwd, "stripe-preflight.config.ts"), "utf8");
   assert.match(text, /^\/\/ Read from Example Shop \(live mode\) by stripe-preflight init on \d{4}-\d{2}-\d{2}\./);
   const config = (await import(pathToFileURL(join(cwd, "stripe-preflight.config.ts")).href)).default;
-  assert.deepEqual(config.environments, { live: { mode: "live", envFile: "live.env" } });
+  assert.deepEqual(config.environments, { live: { mode: "live", keyFile: "live.env" } });
   assert.deepEqual(config.account, { country: "ES", businessName: "Example Shop", supportEmail: "hola@shop.example" });
   assert.deepEqual(config.webhooks, [{ url: URL_, events: EVENTS, apiVersion: "2026-10-28.endive" }]);
   assert.deepEqual(config.paymentMethods, ["card", "apple_pay", "bizum"]);
@@ -224,7 +228,7 @@ test("init writes a config from the account, with the key file as its first envi
   // The written config passes its own check, and a second init refuses to overwrite it.
   out.length = 0;
   assert.equal(await main(["--env", "live", "--only", "webhooks,paymentMethods"], io), 0);
-  assert.equal(await main(["init", "--env-file", "live.env"], io), 2);
+  assert.equal(await main(["init", "--key-file", "live.env"], io), 2);
   assert.match(out.join("\n"), /stripe-preflight\.config\.ts exists/);
 });
 
@@ -235,8 +239,8 @@ test("init keeps a key file inside the project relative, and writes one elsewher
     mkdirSync(project);
     writeFileSync(join(home, "live.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
     const io = { cwd: project, env: {}, fetch: twoAccounts, out: () => {} };
-    assert.equal(await main(["init", "--env-file", "../live.env", "--config", "a.json"], io), 0);
-    const outside = JSON.parse(readFileSync(join(project, "a.json"), "utf8")).environments.live.envFile;
+    assert.equal(await main(["init", "--key-file", "../live.env", "--config", "a.json"], io), 0);
+    const outside = JSON.parse(readFileSync(join(project, "a.json"), "utf8")).environments.live.keyFile;
     assert.equal(outside, `~/${relative(homedir(), join(home, "live.env"))}`);
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -257,7 +261,7 @@ test("init with a restricted key records the permissions it has", async () => {
 });
 
 test("compare shows where two environments differ, and exits 1 when they do", async () => {
-  const { cwd, run } = shop({ environments: { sandbox: { sandbox: true, envFile: "t.env" }, live: { mode: "live", envFile: "l.env" } } });
+  const { cwd, run } = shop({ environments: { sandbox: { sandbox: true, keyFile: "t.env" }, live: { mode: "live", keyFile: "l.env" } } });
   writeFileSync(join(cwd, "t.env"), "STRIPE_SECRET_KEY=sk_test_x\n");
   writeFileSync(join(cwd, "l.env"), "STRIPE_SECRET_KEY=sk_live_x\n");
   const res = await run(["compare", "sandbox", "live"], { fetch: twoAccounts });
@@ -285,4 +289,33 @@ test("compare shows where two environments differ, and exits 1 when they do", as
   );
   assert.match((await run(["compare", "sandbox"], { fetch: twoAccounts })).err, /compare takes two environment names/);
   assert.equal((await run(["compare", "live", "live"], { fetch: twoAccounts })).code, 0);
+});
+
+test("a missing key file: at a terminal it asks for the key, checks it and saves it readable only by you", async () => {
+  const config = { environments: { live: { mode: "live", keyFile: "keys/live.env" } }, webhooks: [{ url: URL_, events: EVENTS }], deliveries: false };
+  const asked: string[] = [];
+  const answer = (key: string) => async (question: string) => (asked.push(question), key);
+
+  const wrong = shop(config);
+  const refused = await wrong.run(["--env", "live"], { ask: answer("sk_test_x") });
+  assert.equal(refused.code, 2);
+  assert.match(refused.err, /Expected a live key, but this is a sk_test key/);
+  assert.equal(existsSync(join(wrong.cwd, "keys/live.env")), false);
+  assert.match(asked[0]!, /^keys\/live\.env doesn't exist\.\nPaste the live key \(sk_live_\.\.\. or rk_\.\.\.\), it won't show: $/);
+
+  const right = shop(config);
+  const res = await right.run(["--env", "live", "--only", "webhooks"], { ask: answer("  sk_live_abc\n") });
+  assert.match(res.err, /^Saved to keys\/live\.env, readable only by you\.$/m);
+  assert.match(res.out, /^stripe-preflight 0\.1\.0: live mode, secret key$/m);
+  assert.equal(readFileSync(join(right.cwd, "keys/live.env"), "utf8"), "STRIPE_SECRET_KEY=sk_live_abc\n");
+  if (process.platform !== "win32") assert.equal(statSync(join(right.cwd, "keys/live.env")).mode & 0o777, 0o600);
+
+  // The next run reads the file and asks nothing.
+  asked.length = 0;
+  await right.run(["--env", "live", "--only", "webhooks"], { ask: answer("never used") });
+  assert.deepEqual(asked, []);
+
+  // Not at a terminal (a script, CI): it stops and says how to fix it.
+  const quiet = shop(config);
+  assert.match((await quiet.run(["--env", "live"])).err, /Key file not found: keys\/live\.env\. Run this in a terminal to paste the key, or create the file with the line STRIPE_SECRET_KEY=\.\.\./);
 });

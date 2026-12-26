@@ -79,7 +79,7 @@ export type Environment = {
   /** The key is from a Stripe sandbox, as with --sandbox. */
   sandbox?: boolean;
   /** Read the key from this file. ~ is your home folder; a relative path starts at the config file. */
-  envFile?: string;
+  keyFile?: string;
   /** The variable that holds the key. Default STRIPE_SECRET_KEY. */
   keyVar?: string;
   /** Where apply stores the signing secret of a webhook it creates, instead of printing it. */
@@ -132,12 +132,12 @@ export function validate(input: unknown): Config {
     const at = `environments.${name}`;
     if (!env || typeof env !== "object") fail(`${at} takes an object`);
     for (const field of Object.keys(env)) {
-      if (!["mode", "sandbox", "envFile", "keyVar", "webhookSecret"].includes(field)) fail(`${at}: unknown field "${field}"`);
+      if (!["mode", "sandbox", "keyFile", "keyVar", "webhookSecret"].includes(field)) fail(`${at}: unknown field "${field}"`);
     }
     if (env.mode !== undefined && env.mode !== "test" && env.mode !== "live") fail(`${at}.mode takes "test" or "live"`);
     if (env.sandbox !== undefined && typeof env.sandbox !== "boolean") fail(`${at}.sandbox takes true or false`);
     if (env.sandbox && env.mode === "live") fail(`${at}: a sandbox has test keys only, so it cannot be live`);
-    if (env.envFile !== undefined && !isText(env.envFile)) fail(`${at}.envFile takes a file path`);
+    if (env.keyFile !== undefined && !isText(env.keyFile)) fail(`${at}.keyFile takes a file path`);
     if (env.keyVar !== undefined && !isVarName(env.keyVar)) fail(`${at}.keyVar takes a variable name`);
     const target = env.webhookSecret;
     if (target !== undefined && !(target && typeof target === "object" && isText(target.file) !== isText(target.command))) {

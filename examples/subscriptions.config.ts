@@ -4,13 +4,13 @@ export default {
   environments: {
     sandbox: {
       sandbox: true,
-      envFile: "~/.config/stripe/app-test.env",
+      keyFile: "~/.config/stripe/app-test.env",
       // apply stores the staging endpoint's signing secret as a GitHub secret of the staging environment.
       webhookSecret: { command: "gh secret set STRIPE_WEBHOOK_SECRET --env staging" },
     },
-    live: { mode: "live", envFile: "~/.config/stripe/app-live.env", webhookSecret: { file: ".env.production.local" } },
+    live: { mode: "live", keyFile: "~/.config/stripe/app-live.env", webhookSecret: { file: ".env.production.local" } },
     // The restricted key the app uses: stripe-preflight --env app --only permissions
-    app: { mode: "live", envFile: "~/.config/stripe/app-restricted.env" },
+    app: { mode: "live", keyFile: "~/.config/stripe/app-restricted.env" },
   },
   account: { country: "CH", businessName: "Example App", supportEmail: "support@app.example", url: "https://app.example" },
   webhooks: [

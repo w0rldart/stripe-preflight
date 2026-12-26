@@ -67,8 +67,8 @@ test("config: environments and secret names are checked before calling Stripe", 
   const bad = (environments: unknown) => run({ environments } as Config, stripe);
   await assert.rejects(bad({ live: { mode: "prod" } }), /environments\.live\.mode takes "test" or "live"/);
   await assert.rejects(bad({ live: { sandbox: true, mode: "live" } }), /environments\.live: a sandbox has test keys only/);
-  await assert.rejects(bad({ live: { envFile: "x", webhookSecret: { file: "a", command: "b" } } }), /webhookSecret takes \{ file \} or \{ command \}/);
-  await assert.rejects(bad({ live: { keyFile: "x" } }), /environments\.live: unknown field "keyFile"/);
+  await assert.rejects(bad({ live: { keyFile: "x", webhookSecret: { file: "a", command: "b" } } }), /webhookSecret takes \{ file \} or \{ command \}/);
+  await assert.rejects(bad({ live: { keyPath: "x" } }), /environments\.live: unknown field "keyPath"/);
   await assert.rejects(run({ webhooks: [{ url: URL_, events: EVENTS, secretName: "my-secret" }] }, stripe), /secretName takes a variable name/);
   assert.equal(stripe.calls.length, 0);
 });
