@@ -31,7 +31,7 @@ It needs Node 22.18 or later. It has no dependencies, talks only to api.stripe.c
 Put a secret key in a file outside your project, as the line `STRIPE_SECRET_KEY=sk_live_...`. Then:
 
 ```sh
-npx stripe-preflight init --env-file ~/.config/stripe/live.env
+npx stripe-preflight init --key-file ~/.config/stripe/live.env
 npx stripe-preflight --env live
 ```
 
@@ -61,16 +61,16 @@ npx stripe-preflight compare sandbox live # shows where two environments differ
 The key comes from `STRIPE_SECRET_KEY`. To read it from a file instead:
 
 ```sh
-npx stripe-preflight --env-file .dev.vars
+npx stripe-preflight --key-file .dev.vars
 ```
 
-The file is read directly, so a key exported in your shell cannot take its place.
+The file is read directly, so a key exported in your shell cannot take its place. If the file doesn't exist yet and you run this in a terminal, it asks for the key without showing it, checks that it is of the right mode, and saves the file so only you can read it. In a script or CI it stops instead.
 
 | Option | |
 | --- | --- |
 | `--config <file>` | Config file. By default `stripe-preflight.config.ts`, `.mts`, `.mjs`, `.js` or `.json` in the current folder. With `init`, the file to write. |
 | `--env <name>` | Use an environment from the config: its key file, mode and secret storage. See [Environments](#environments). |
-| `--env-file <file>` | Read the key from this file. |
+| `--key-file <file>` | Read the key from this file. It isn't called `--env-file` because Node takes that flag for itself. |
 | `--key-var <name>` | The variable that holds the key. Default `STRIPE_SECRET_KEY`. |
 | `--expect <mode>` | `test` or `live`. Stops if the key is of the other mode. |
 | `--sandbox` | The key is from a Stripe sandbox. A sandbox keeps its own public details, under a name like "Example Shop sandbox", so the account check compares only the country. |
@@ -139,9 +139,9 @@ Most apps run against two or three keys: the sandbox, live, and the app's own re
 ```ts
 export default {
   environments: {
-    sandbox: { sandbox: true, envFile: "~/.config/stripe/shop-test.env" },
-    live: { mode: "live", envFile: "~/.config/stripe/shop-live.env", webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" } },
-    app: { mode: "live", envFile: "~/.config/stripe/shop-app.env" },
+    sandbox: { sandbox: true, keyFile: "~/.config/stripe/shop-test.env" },
+    live: { mode: "live", keyFile: "~/.config/stripe/shop-live.env", webhookSecret: { command: "npx wrangler secret put STRIPE_WEBHOOK_SECRET" } },
+    app: { mode: "live", keyFile: "~/.config/stripe/shop-app.env" },
   },
   // the rest of the config
 };
@@ -157,7 +157,7 @@ Each environment can set:
 
 - `mode`: `test` or `live`. The run stops if the key is of the other mode, as with `--expect`.
 - `sandbox`: `true` for a Stripe sandbox, as with `--sandbox`.
-- `envFile`: the file that holds the key. `~` is your home folder. A relative path starts at the config file.
+- `keyFile`: the file that holds the key. `~` is your home folder. A relative path starts at the config file.
 - `keyVar`: the variable in that file. Default `STRIPE_SECRET_KEY`.
 - `webhookSecret`: where `apply` stores the signing secret of a webhook it creates, instead of printing it. `{ file: ".dev.vars" }` sets the line `STRIPE_WEBHOOK_SECRET=...` in that file and keeps every other line. `{ command: "..." }` runs the command with the secret on its input, the way `wrangler secret put` and `gh secret set` read it. The secret and its name are also in `STRIPE_PREFLIGHT_SECRET` and `STRIPE_PREFLIGHT_SECRET_NAME`, for tools that take the value as an argument.
 
@@ -168,7 +168,7 @@ If storing fails, the report says why and prints the secret, so it is never lost
 ## Start from an existing account
 
 ```sh
-npx stripe-preflight init --env-file ~/.config/stripe/shop-live.env
+npx stripe-preflight init --key-file ~/.config/stripe/shop-live.env
 ```
 
 `init` reads the account and writes `stripe-preflight.config.ts`: the public details, every webhook endpoint with its events and API version, the payment methods that are on, the Dashboard steps, and the products that carry a `preflight_key` in their metadata, with their active prices. It lists the products and prices it left out, such as a tiered price, which has no fixed amount. With a restricted key, it also records the permissions the key has. The key file becomes the config's first environment.
